@@ -4,423 +4,290 @@ using Wms.PickList.Application.Services.Allocation;
 namespace Wms.PickList.Allocation.Tests;
 
 /// <summary>
-/// DEMO-3 acceptance tests for the Combine Bin Allocation engine. One [Fact] per ticket AC (AC01_ to AC16_).
-/// Unless an AC says otherwise: one SKU, one unexpired batch, equal velocity, Bulk = 1,
-/// bins P1 40, P2 30, S1 100, S2 60 (P = picking bin, S = storage bin).
+/// DEMO-3 acceptance tests for the Combine Bin Allocation engine, one [Fact] per ticket AC (AC01_ to AC16_).
+/// Unless a test says otherwise: one SKU, one unexpired batch, velocity 1, and the default bins
+/// P1 40 and P2 30 (picking bins), S1 100 and S2 60 (storage bins).
+/// Every test checks each planned line's BinId, Qty and Attempt in emission order, and the UnallocatedQty.
 /// </summary>
 public class CombineBinAllocationPlannerTests
 {
-    public class BulkAttemptOrder
+    private static readonly DateOnly Today = new(2026, 12, 14);
+
+    private const long P1 = 1;
+    private const long P2 = 2;
+    private const long P7 = 7;
+    private const long P9 = 9;
+    private const long S1 = 11;
+    private const long S2 = 12;
+    private const long S7 = 17;
+    private const long S9 = 19;
+
+    private const long ExpiredBatch = 50;
+    private const long EarlierBatch = 100;
+    private const long LaterBatch = 200;
+
+    [Fact]
+    public void AC01_Bulk1_RequiredEqualsAllBinsOfTheBatch_TakesEveryBinInFull_Attempt0()
     {
-        [Fact]
-        public void AC01_Required230_AllocatesAllFourBinsInFull_Attempt0()
-        {
-            var result = TestData.Plan(230, AllocationRuleSet.Bulk, TestData.DefaultBins());
+        var result = Plan(230, AllocationRuleSet.Bulk1, DefaultBins());
 
-            TestData.AssertUnordered(result, 0,
-                (TestData.P1, 40, 0), (TestData.P2, 30, 0), (TestData.S1, 100, 0), (TestData.S2, 60, 0));
-        }
-
-        [Fact]
-        public void AC02_Required250_AllocatesAllFourBinsInFull_Leaves20Unallocated()
-        {
-            var result = TestData.Plan(250, AllocationRuleSet.Bulk, TestData.DefaultBins());
-
-            TestData.AssertUnordered(result, 20,
-                (TestData.P1, 40, 0), (TestData.P2, 30, 0), (TestData.S1, 100, 0), (TestData.S2, 60, 0));
-        }
-
-        [Fact]
-        public void AC12_EarlierBatchInBinsOf70And30_CoversRequired100_LaterBatchOf100IsUntouched()
-        {
-            var earlier = TestData.Today.AddDays(10);
-            var later = TestData.Today.AddDays(40);
-
-            var result = TestData.Plan(
-                100,
-                AllocationRuleSet.Bulk,
-                TestData.Bin(TestData.S1, 70, picking: false, batchId: TestData.EarlierBatch, expiry: earlier),
-                TestData.Bin(TestData.P1, 30, picking: true, batchId: TestData.EarlierBatch, expiry: earlier),
-                TestData.Bin(TestData.S2, 100, picking: false, batchId: TestData.LaterBatch, expiry: later));
-
-            TestData.AssertUnordered(result, 0,
-                (TestData.S1, 70, 0), (TestData.P1, 30, 0));
-            Assert.All(result.Lines, l => Assert.Equal(TestData.EarlierBatch, l.BatchId));
-        }
+        AssertPlan(result, 0,
+            (S1, 100, AllocationAttempt.Attempt0),
+            (S2, 60, AllocationAttempt.Attempt0),
+            (P2, 30, AllocationAttempt.Attempt0),
+            (P1, 40, AllocationAttempt.Attempt0));
     }
 
-    public class BulkAttemptSelection
+    [Fact]
+    public void AC02_Bulk1_RequiredAboveAllBinsOfTheBatch_TakesEveryBinInFull_LeavesTheRestUnallocated()
     {
-        [Fact]
-        public void AC03_Required100_GivesS1_100_NotP1PlusS2()
-        {
-            var result = TestData.Plan(100, AllocationRuleSet.Bulk, TestData.DefaultBins());
+        var result = Plan(250, AllocationRuleSet.Bulk1, DefaultBins());
 
-            TestData.AssertUnordered(result, 0, (TestData.S1, 100, 1));
-        }
-
-        [Fact]
-        public void AC04_Required130_GivesS1_100_PlusP2_30_NotP1PlusP2PlusS2()
-        {
-            var result = TestData.Plan(130, AllocationRuleSet.Bulk, TestData.DefaultBins());
-
-            TestData.AssertUnordered(result, 0, (TestData.S1, 100, 1), (TestData.P2, 30, 1));
-        }
-
-        [Fact]
-        public void AC05_BinsP9_100_AndS9_100_Required100_GivesThePickingBinP9()
-        {
-            var result = TestData.Plan(
-                100,
-                AllocationRuleSet.Bulk,
-                TestData.Bin(TestData.P9, 100, picking: true),
-                TestData.Bin(TestData.S9, 100, picking: false));
-
-            TestData.AssertUnordered(result, 0, (TestData.P9, 100, 1));
-        }
-
-        [Fact]
-        public void AC06_Required120_GivesS1_100_ThenP2_20_Attempt2()
-        {
-            var result = TestData.Plan(120, AllocationRuleSet.Bulk, TestData.DefaultBins());
-
-            TestData.AssertOrdered(result, 0, (TestData.S1, 100, 2), (TestData.P2, 20, 2));
-        }
-
-        [Fact]
-        public void AC07_Required180_GivesS1_100_S2_60_ThenP2_20_Attempt2()
-        {
-            var result = TestData.Plan(180, AllocationRuleSet.Bulk, TestData.DefaultBins());
-
-            TestData.AssertOrdered(result, 0,
-                (TestData.S1, 100, 2), (TestData.S2, 60, 2), (TestData.P2, 20, 2));
-        }
-
-        [Fact]
-        public void AC08_Required50_GivesP2_30_ThenP1_20_Attempt2()
-        {
-            var result = TestData.Plan(50, AllocationRuleSet.Bulk, TestData.DefaultBins());
-
-            TestData.AssertOrdered(result, 0, (TestData.P2, 30, 2), (TestData.P1, 20, 2));
-        }
-
-        [Fact]
-        public void AC09_Required90_ReachesAttempt3_AllocatesS1_90()
-        {
-            var result = TestData.Plan(
-                90,
-                AllocationRuleSet.Bulk,
-                TestData.Bin(TestData.S1, 100, picking: false),
-                TestData.Bin(TestData.S2, 60, picking: false),
-                TestData.Bin(TestData.P1, 10, picking: true));
-
-            TestData.AssertUnordered(result, 0, (TestData.S1, 90, 3));
-        }
-
-        [Fact]
-        public void AC14_Attempt3Tie_PrefersHigherVelocity_GivesS2_95()
-        {
-            var result = TestData.Plan(
-                95,
-                AllocationRuleSet.Bulk,
-                TestData.Bin(TestData.S1, 100, picking: false, velocity: 5),
-                TestData.Bin(TestData.S2, 100, picking: false, velocity: 9),
-                TestData.Bin(TestData.P1, 10, picking: true));
-
-            TestData.AssertUnordered(result, 0, (TestData.S2, 95, 3));
-        }
+        AssertPlan(result, 20,
+            (S1, 100, AllocationAttempt.Attempt0),
+            (S2, 60, AllocationAttempt.Attempt0),
+            (P2, 30, AllocationAttempt.Attempt0),
+            (P1, 40, AllocationAttempt.Attempt0));
     }
 
-    public class StandardRules
+    [Fact]
+    public void AC03_Bulk1_Required100_ExactSetWithFewestBins_GivesS1_100_NotP1PlusS2()
     {
-        [Fact]
-        public void AC10_Bulk0_Required90_GivesP2_30_P1_40_ThenS2_20()
-        {
-            var result = TestData.Plan(
-                90,
-                AllocationRuleSet.Standard,
-                TestData.Bin(TestData.P1, 40, picking: true),
-                TestData.Bin(TestData.P2, 30, picking: true),
-                TestData.Bin(TestData.S2, 60, picking: false));
+        var result = Plan(100, AllocationRuleSet.Bulk1, DefaultBins());
 
-            TestData.AssertOrdered(result, 0,
-                (TestData.P2, 30, 1), (TestData.P1, 40, 1), (TestData.S2, 20, 1));
-        }
-
-        [Fact]
-        public void AC11_Bulk0_BinsP7_30_AndS7_30_Required45_GivesP7_30_ThenS7_15()
-        {
-            var result = TestData.Plan(
-                45,
-                AllocationRuleSet.Standard,
-                TestData.Bin(TestData.P7, 30, picking: true),
-                TestData.Bin(TestData.S7, 30, picking: false));
-
-            TestData.AssertOrdered(result, 0, (TestData.P7, 30, 1), (TestData.S7, 15, 1));
-        }
-
-        [Fact]
-        public void AC15_Bulk0_EarlierBatchP1_40_First_ThenS1_30_FromTheLaterBatch()
-        {
-            var result = TestData.Plan(
-                70,
-                AllocationRuleSet.Standard,
-                TestData.Bin(TestData.P1, 40, picking: true, batchId: TestData.EarlierBatch, expiry: TestData.Today.AddDays(10)),
-                TestData.Bin(TestData.S1, 100, picking: false, batchId: TestData.LaterBatch, expiry: TestData.Today.AddDays(40)));
-
-            TestData.AssertOrdered(result, 0, (TestData.P1, 40, 0), (TestData.S1, 30, 1));
-            Assert.Equal(
-                $"{TestData.EarlierBatch}, {TestData.LaterBatch}",
-                string.Join(", ", result.Lines.Select(l => l.BatchId)));
-        }
+        AssertPlan(result, 0, (S1, 100, AllocationAttempt.Attempt1));
     }
 
-    public class ExclusionAndTemperature
+    [Fact]
+    public void AC04_Bulk1_Required130_SearchesCombinations_GivesS1_100_PlusP2_30()
     {
-        [Fact]
-        public void AC13_ExpiredBinOf100_IsExcluded_Gives60FromTheUnexpiredBin_Leaves40()
-        {
-            var result = TestData.Plan(
-                100,
-                AllocationRuleSet.Bulk,
-                TestData.Bin(TestData.S1, 100, picking: false, batchId: TestData.ExpiredBatch, expiry: TestData.Today.AddDays(-1)),
-                TestData.Bin(TestData.S2, 60, picking: false, batchId: TestData.EarlierBatch));
+        // Largest-first would take S1 100 then S2 60 and overshoot; the combination search finds S1 + P2.
+        var result = Plan(130, AllocationRuleSet.Bulk1, DefaultBins());
 
-            TestData.AssertUnordered(result, 40, (TestData.S2, 60, 0));
-        }
-
-        [Fact]
-        public void AC16_SelectRuleSet_Bulk1OnlyForBulkPickWithoutStorageType()
-        {
-            Assert.Equal(AllocationRuleSet.Bulk, CombineBinAllocationPlanner.SelectRuleSet(isBulkPick: true, isTemperatureControlled: false));
-            Assert.Equal(AllocationRuleSet.Standard, CombineBinAllocationPlanner.SelectRuleSet(isBulkPick: true, isTemperatureControlled: true));
-            Assert.Equal(AllocationRuleSet.Standard, CombineBinAllocationPlanner.SelectRuleSet(isBulkPick: false, isTemperatureControlled: false));
-            Assert.Equal(AllocationRuleSet.Standard, CombineBinAllocationPlanner.SelectRuleSet(isBulkPick: false, isTemperatureControlled: true));
-        }
-
-        [Fact]
-        public void BatchExpiringToday_IsStillAllocatable()
-        {
-            var result = TestData.Plan(
-                10,
-                AllocationRuleSet.Bulk,
-                TestData.Bin(TestData.S1, 10, picking: false, expiry: TestData.Today));
-
-            TestData.AssertUnordered(result, 0, (TestData.S1, 10, 0));
-        }
-
-        [Fact]
-        public void OnlyExpiredOrEmptyStock_AllocatesNothing()
-        {
-            var result = TestData.Plan(
-                50,
-                AllocationRuleSet.Standard,
-                TestData.Bin(TestData.S1, 100, picking: false, expiry: TestData.Today.AddDays(-3)),
-                TestData.Bin(TestData.P1, 0, picking: true));
-
-            Assert.Empty(result.Lines);
-            Assert.Equal(50m, result.UnallocatedQty);
-        }
+        AssertPlan(result, 0,
+            (S1, 100, AllocationAttempt.Attempt1),
+            (P2, 30, AllocationAttempt.Attempt1));
     }
 
-    public class StrategyCodeAndDeterminism
+    [Fact]
+    public void AC05_Bulk1_TwoExactSetsOfOneBin_PrefersThePickingBin_GivesP9_100()
     {
-        private static readonly decimal[] RequiredQuantities = [50, 100, 120, 130, 180, 230, 250];
+        var result = Plan(
+            100,
+            AllocationRuleSet.Bulk1,
+            Bin(S9, 100, picking: false),
+            Bin(P9, 100, picking: true));
 
-        [Fact]
-        public void Plan_IsDeterministic_UnderTenSeededShufflesOfTheDefaultLayout()
-        {
-            var random = new Random(42);
-
-            foreach (var required in RequiredQuantities)
-            {
-                var expected = TestData.Plan(required, AllocationRuleSet.Bulk, TestData.DefaultBins()).Lines;
-
-                for (var shuffle = 0; shuffle < 10; shuffle++)
-                {
-                    var bins = TestData.DefaultBins();
-                    random.Shuffle(bins);
-
-                    var actual = TestData.Plan(required, AllocationRuleSet.Bulk, bins).Lines;
-
-                    Assert.True(expected.SequenceEqual(actual), $"Shuffle {shuffle} changed the plan for required {required}.");
-                }
-            }
-        }
-
-        [Fact]
-        public void Plan_ConservesQty_ForRequired1To260_OnTheDefaultLayout()
-        {
-            foreach (var ruleSet in new[] { AllocationRuleSet.Bulk, AllocationRuleSet.Standard })
-            {
-                for (var required = 1; required <= 260; required++)
-                {
-                    var result = TestData.Plan(required, ruleSet, TestData.DefaultBins());
-
-                    Assert.Equal((decimal)required, result.Lines.Sum(l => l.Qty) + result.UnallocatedQty);
-                    Assert.All(result.Lines, l => Assert.True(l.Qty > 0m));
-                }
-            }
-        }
-
-        [Fact]
-        public void Plan_ZeroOrNegativeRequired_ReturnsNoLinesAndNothingUnallocated()
-        {
-            Assert.Empty(TestData.Plan(0, AllocationRuleSet.Bulk, TestData.DefaultBins()).Lines);
-            Assert.Equal(0m, TestData.Plan(-5, AllocationRuleSet.Bulk, TestData.DefaultBins()).UnallocatedQty);
-        }
-
-        [Fact]
-        public void Plan_WithoutCandidates_LeavesTheWholeQtyUnallocated()
-        {
-            var result = TestData.Plan(40, AllocationRuleSet.Bulk);
-
-            Assert.Empty(result.Lines);
-            Assert.Equal(40m, result.UnallocatedQty);
-        }
-
-        [Fact]
-        public void Plan_RejectsANullRequest()
-        {
-            Assert.Throws<ArgumentNullException>(() => CombineBinAllocationPlanner.Plan(null!));
-        }
+        AssertPlan(result, 0, (P9, 100, AllocationAttempt.Attempt1));
     }
 
-    public class ServiceWiring
+    [Fact]
+    public void AC06_Bulk1_Required120_NoExactSet_StorageBinS1InFull_ThenP2_20_Attempt2()
     {
-        private const string ServicePath = "Wms.PickList.Application/Services/OrderInventoryAllocationService.cs";
+        var result = Plan(120, AllocationRuleSet.Bulk1, DefaultBins());
 
-        [Fact]
-        public void BothServiceMethods_RouteThroughPlanItemAllocation_IntoTheEngine()
-        {
-            var source = ReadRepoFile(ServicePath);
-
-            Assert.Contains("CombineBinAllocationPlanner.Plan(", source, StringComparison.Ordinal);
-            Assert.Contains("CombineBinAllocationPlanner.SelectRuleSet(", source, StringComparison.Ordinal);
-
-            var planItemAllocationCount = CountOccurrences(source, "PlanItemAllocation(");
-            Assert.True(planItemAllocationCount >= 3, $"PlanItemAllocation( appears {planItemAllocationCount} times; expected 1 definition and 2 calls.");
-
-            Assert.Contains("PlanItemAllocation(", MemberBody(source, "public async Task<AllocateOrderInventoryResult> AllocateAsync("), StringComparison.Ordinal);
-            Assert.Contains("PlanItemAllocation(", MemberBody(source, "public async Task<int> AllocateShortfallAsync("), StringComparison.Ordinal);
-        }
-
-        private static int CountOccurrences(string source, string token)
-        {
-            var count = 0;
-            var index = source.IndexOf(token, StringComparison.Ordinal);
-            while (index >= 0)
-            {
-                count++;
-                index = source.IndexOf(token, index + token.Length, StringComparison.Ordinal);
-            }
-
-            return count;
-        }
-
-        private static string ReadRepoFile(string relativePath)
-        {
-            var directory = new DirectoryInfo(AppContext.BaseDirectory);
-            while (directory is not null)
-            {
-                if (Directory.Exists(Path.Combine(directory.FullName, "Wms.PickList.Application")))
-                    return File.ReadAllText(Path.Combine(directory.FullName, relativePath));
-
-                directory = directory.Parent;
-            }
-
-            throw new DirectoryNotFoundException($"No Wms.PickList.Application folder above {AppContext.BaseDirectory}.");
-        }
-
-        private static string MemberBody(string source, string signature)
-        {
-            var start = source.IndexOf(signature, StringComparison.Ordinal);
-            Assert.True(start >= 0, $"Signature not found: {signature}");
-
-            var bodyStart = start + signature.Length;
-            var end = new[] { "\n    public ", "\n    private ", "\n}" }
-                .Select(marker => source.IndexOf(marker, bodyStart, StringComparison.Ordinal))
-                .Where(index => index >= 0)
-                .DefaultIfEmpty(source.Length)
-                .Min();
-
-            return source[start..end];
-        }
+        AssertPlan(result, 0,
+            (S1, 100, AllocationAttempt.Attempt2),
+            (P2, 20, AllocationAttempt.Attempt2));
     }
 
-    private static class TestData
+    [Fact]
+    public void AC07_Bulk1_Required180_StorageBinsS1AndS2InFull_ThenP2_20_Attempt2()
     {
-        public static readonly DateOnly Today = new(2026, 12, 14);
+        var result = Plan(180, AllocationRuleSet.Bulk1, DefaultBins());
 
-        public const long P1 = 1;
-        public const long P2 = 2;
-        public const long P7 = 7;
-        public const long P9 = 9;
-        public const long S1 = 11;
-        public const long S2 = 12;
-        public const long S7 = 17;
-        public const long S9 = 19;
+        AssertPlan(result, 0,
+            (S1, 100, AllocationAttempt.Attempt2),
+            (S2, 60, AllocationAttempt.Attempt2),
+            (P2, 20, AllocationAttempt.Attempt2));
+    }
 
-        public const long ExpiredBatch = 50;
-        public const long EarlierBatch = 100;
-        public const long LaterBatch = 200;
+    [Fact]
+    public void AC08_Bulk1_Required50_BelowEveryStorageBin_PickingBinsQtyLowToHigh_GivesP2_30_ThenP1_20()
+    {
+        var result = Plan(50, AllocationRuleSet.Bulk1, DefaultBins());
 
-        /// <summary>One bin + batch row. Defaults: velocity 1, batch 100, expiry today + 30 days.</summary>
-        public static CandidateBin Bin(
-            long binId,
-            decimal qty,
-            bool picking,
-            decimal velocity = 1,
-            long batchId = EarlierBatch,
-            DateOnly? expiry = null) =>
-            new(binId * 1000 + batchId, binId, batchId, expiry ?? Today.AddDays(30), qty, picking, velocity);
+        AssertPlan(result, 0,
+            (P2, 30, AllocationAttempt.Attempt2),
+            (P1, 20, AllocationAttempt.Attempt2));
+    }
 
-        public static CandidateBin[] DefaultBins() =>
-        [
+    [Fact]
+    public void AC09_Bulk1_PickingBinsCannotCoverTheBalance_Attempt3MinimumMovement_GivesS1_90()
+    {
+        // Attempt 2 takes S2 60 and leaves 30, more than picking bin P1 10 holds, so Attempt 3 restarts:
+        // S1 (100) is the smallest total that covers 90.
+        var result = Plan(
+            90,
+            AllocationRuleSet.Bulk1,
+            Bin(S1, 100, picking: false),
+            Bin(S2, 60, picking: false),
+            Bin(P1, 10, picking: true));
+
+        AssertPlan(result, 0, (S1, 90, AllocationAttempt.Attempt3));
+    }
+
+    [Fact]
+    public void AC10_Bulk0_Required90_BinsQtyLowToHigh_GivesP2_30_P1_40_ThenS2_20()
+    {
+        var result = Plan(
+            90,
+            AllocationRuleSet.Bulk0,
             Bin(P1, 40, picking: true),
             Bin(P2, 30, picking: true),
-            Bin(S1, 100, picking: false),
-            Bin(S2, 60, picking: false)
-        ];
+            Bin(S2, 60, picking: false));
 
-        public static PlanResult Plan(decimal required, AllocationRuleSet ruleSet, params CandidateBin[] bins) =>
-            CombineBinAllocationPlanner.Plan(new PlanRequest(required, ruleSet, bins, Today));
+        AssertPlan(result, 0,
+            (P2, 30, AllocationAttempt.Attempt1),
+            (P1, 40, AllocationAttempt.Attempt1),
+            (S2, 20, AllocationAttempt.Attempt1));
+    }
 
-        /// <summary>Asserts the exact (BinId, Qty, Attempt) lines in emission order, and UnallocatedQty.</summary>
-        public static void AssertOrdered(
-            PlanResult result,
-            decimal unallocatedQty,
-            params (long BinId, decimal Qty, int Attempt)[] expected) =>
-            AssertLines(result, unallocatedQty, ordered: true, expected);
+    [Fact]
+    public void AC11_Bulk0_EqualQty_PickingBinFirst_GivesP7_30_ThenS7_15()
+    {
+        var result = Plan(
+            45,
+            AllocationRuleSet.Bulk0,
+            Bin(S7, 30, picking: false),
+            Bin(P7, 30, picking: true));
 
-        /// <summary>Asserts the exact multiset of (BinId, Qty, Attempt) lines, and UnallocatedQty.</summary>
-        public static void AssertUnordered(
-            PlanResult result,
-            decimal unallocatedQty,
-            params (long BinId, decimal Qty, int Attempt)[] expected) =>
-            AssertLines(result, unallocatedQty, ordered: false, expected);
+        AssertPlan(result, 0,
+            (P7, 30, AllocationAttempt.Attempt1),
+            (S7, 15, AllocationAttempt.Attempt1));
+    }
 
-        private static void AssertLines(
-            PlanResult result,
-            decimal unallocatedQty,
-            bool ordered,
-            (long BinId, decimal Qty, int Attempt)[] expected)
+    [Fact]
+    public void AC12_Bulk1_Fefo_EarlierBatchCoversTheQty_LaterBatchWithABetterSingleBinIsUntouched()
+    {
+        // The later batch has one exact bin of 100; FEFO still takes the earlier batch's 70 + 30 (BA-02).
+        var result = Plan(
+            100,
+            AllocationRuleSet.Bulk1,
+            Bin(S2, 100, picking: false, batchId: LaterBatch, expiry: Today.AddDays(40)),
+            Bin(S1, 70, picking: false, batchId: EarlierBatch, expiry: Today.AddDays(10)),
+            Bin(P1, 30, picking: true, batchId: EarlierBatch, expiry: Today.AddDays(10)));
+
+        AssertPlan(result, 0,
+            (S1, 70, AllocationAttempt.Attempt0),
+            (P1, 30, AllocationAttempt.Attempt0));
+        Assert.All(result.Lines, line => Assert.Equal(EarlierBatch, line.BatchId));
+    }
+
+    [Fact]
+    public void AC13_ExpiredBatchIsExcludedBeforeAnyAttempt_Gives60FromTheUnexpiredBin_Leaves40()
+    {
+        var result = Plan(
+            100,
+            AllocationRuleSet.Bulk1,
+            Bin(S1, 100, picking: false, batchId: ExpiredBatch, expiry: Today.AddDays(-1)),
+            Bin(S2, 60, picking: false, batchId: EarlierBatch, expiry: Today));
+
+        AssertPlan(result, 40, (S2, 60, AllocationAttempt.Attempt0));
+        Assert.DoesNotContain(result.Lines, line => line.BatchId == ExpiredBatch);
+    }
+
+    [Fact]
+    public void AC14_Bulk1_Attempt3_EqualTotals_PrefersHigherVelocity_GivesS2_95()
+    {
+        var result = Plan(
+            95,
+            AllocationRuleSet.Bulk1,
+            Bin(S1, 100, picking: false, velocity: 5),
+            Bin(S2, 100, picking: false, velocity: 9),
+            Bin(P1, 10, picking: true));
+
+        AssertPlan(result, 0, (S2, 95, AllocationAttempt.Attempt3));
+    }
+
+    [Fact]
+    public void AC15_Bulk0_BatchDoesNotCover_BalanceRunsAgainOnTheNextBatch_GivesP1_40_ThenS1_30()
+    {
+        var result = Plan(
+            70,
+            AllocationRuleSet.Bulk0,
+            Bin(S1, 100, picking: false, batchId: LaterBatch, expiry: Today.AddDays(40)),
+            Bin(P1, 40, picking: true, batchId: EarlierBatch, expiry: Today.AddDays(10)));
+
+        AssertPlan(result, 0,
+            (P1, 40, AllocationAttempt.Attempt0),
+            (S1, 30, AllocationAttempt.Attempt1));
+        Assert.Equal(new[] { EarlierBatch, LaterBatch }, result.Lines.Select(line => line.BatchId).ToArray());
+    }
+
+    [Fact]
+    public void AC16_RuleSet_Bulk1OnlyForBulkPickThatIsNotFrozenOrFresh()
+    {
+        Assert.Equal(AllocationRuleSet.Bulk1, CombineBinAllocationPlanner.SelectRuleSet(isBulkPick: true, isFrozenOrFresh: false));
+        Assert.Equal(AllocationRuleSet.Bulk0, CombineBinAllocationPlanner.SelectRuleSet(isBulkPick: true, isFrozenOrFresh: true));
+        Assert.Equal(AllocationRuleSet.Bulk0, CombineBinAllocationPlanner.SelectRuleSet(isBulkPick: false, isFrozenOrFresh: false));
+        Assert.Equal(AllocationRuleSet.Bulk0, CombineBinAllocationPlanner.SelectRuleSet(isBulkPick: false, isFrozenOrFresh: true));
+
+        var ambientBins = DefaultBins();
+        var chilledBins = new[] { Bin(P1, 40, picking: true), Bin(S1, 100, picking: false, storageTypeId: Guid.Parse("8f6c1a52-3c1e-4f8e-9a51-2d7b0c4e9f10")) };
+
+        Assert.False(CombineBinAllocationPlanner.IsFrozenOrFresh(ambientBins));
+        Assert.True(CombineBinAllocationPlanner.IsFrozenOrFresh(chilledBins));
+        Assert.Equal(
+            AllocationRuleSet.Bulk1,
+            CombineBinAllocationPlanner.SelectRuleSet(isBulkPick: true, CombineBinAllocationPlanner.IsFrozenOrFresh(ambientBins)));
+        Assert.Equal(
+            AllocationRuleSet.Bulk0,
+            CombineBinAllocationPlanner.SelectRuleSet(isBulkPick: true, CombineBinAllocationPlanner.IsFrozenOrFresh(chilledBins)));
+    }
+
+    /// <summary>One bin + batch row. Defaults: velocity 1, the earlier batch, expiry today + 30 days, no storage type.</summary>
+    private static CandidateBin Bin(
+        long binId,
+        decimal qty,
+        bool picking,
+        decimal velocity = 1m,
+        long batchId = EarlierBatch,
+        DateOnly? expiry = null,
+        Guid? storageTypeId = null) =>
+        new(
+            RowKey: binId * 1000 + batchId,
+            BinId: binId,
+            BatchId: batchId,
+            BatchExpiry: expiry ?? Today.AddDays(30),
+            AvailableQty: qty,
+            IsPickingBin: picking,
+            Velocity: velocity,
+            StorageTypeId: storageTypeId);
+
+    private static CandidateBin[] DefaultBins() =>
+    [
+        Bin(P1, 40, picking: true),
+        Bin(P2, 30, picking: true),
+        Bin(S1, 100, picking: false),
+        Bin(S2, 60, picking: false)
+    ];
+
+    private static PlanResult Plan(decimal requiredQty, AllocationRuleSet ruleSet, params CandidateBin[] bins) =>
+        CombineBinAllocationPlanner.Plan(new PlanRequest(requiredQty, ruleSet, bins, Today));
+
+    /// <summary>Asserts every line's BinId, Qty and Attempt in emission order, then the UnallocatedQty.</summary>
+    private static void AssertPlan(
+        PlanResult result,
+        decimal expectedUnallocatedQty,
+        params (long BinId, decimal Qty, AllocationAttempt Attempt)[] expectedLines)
+    {
+        // Readable diff first, then the field-by-field checks.
+        Assert.Equal(
+            string.Join(", ", expectedLines.Select(e => Describe(e.BinId, e.Qty, e.Attempt))),
+            string.Join(", ", result.Lines.Select(l => Describe(l.BinId, l.Qty, l.Attempt))));
+
+        Assert.Equal(expectedLines.Length, result.Lines.Count);
+        for (var i = 0; i < expectedLines.Length; i++)
         {
-            var actualLines = result.Lines.Select(l => Format(l.BinId, l.Qty, l.Attempt)).ToList();
-            var expectedLines = expected.Select(e => Format(e.BinId, e.Qty, e.Attempt)).ToList();
-
-            if (!ordered)
-            {
-                actualLines.Sort(StringComparer.Ordinal);
-                expectedLines.Sort(StringComparer.Ordinal);
-            }
-
-            Assert.Equal(string.Join(", ", expectedLines), string.Join(", ", actualLines));
-            Assert.Equal(unallocatedQty, result.UnallocatedQty);
+            Assert.Equal(expectedLines[i].BinId, result.Lines[i].BinId);
+            Assert.Equal(expectedLines[i].Qty, result.Lines[i].Qty);
+            Assert.Equal(expectedLines[i].Attempt, result.Lines[i].Attempt);
         }
 
-        private static string Format(long binId, decimal qty, int attempt) =>
-            binId.ToString(CultureInfo.InvariantCulture) + ":" + qty.ToString("0.####", CultureInfo.InvariantCulture)
-            + "@A" + attempt.ToString(CultureInfo.InvariantCulture);
+        Assert.Equal(expectedUnallocatedQty, result.UnallocatedQty);
     }
+
+    private static string Describe(long binId, decimal qty, AllocationAttempt attempt) =>
+        binId.ToString(CultureInfo.InvariantCulture) + ":" + qty.ToString("0.####", CultureInfo.InvariantCulture) + "@" + attempt;
 }

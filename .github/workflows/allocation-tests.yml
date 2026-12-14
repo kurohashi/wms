@@ -1,7 +1,7 @@
 name: allocation-tests
 
-# Runs the Combine Bin Allocation engine tests. Only Wms.PickList.Allocation.Tests is built: the rest of the
-# solution depends on projects and private Dit.* packages that are not in this repository.
+# Runs the Combine Bin Allocation engine tests (DEMO-3). Only Wms.PickList.Allocation.Tests is built: the rest of the
+# repository depends on projects and private Dit.* packages that are not in it.
 on:
   pull_request:
 
@@ -21,4 +21,4 @@ jobs:
           dotnet-version: '10.0.x'
 
       - name: Test allocation engine
-        run: dotnet test Wms.PickList.Allocation.Tests/Wms.PickList.Allocation.Tests.csproj --configuration Release --logger "console;verbosity=normal"
+        run: dotnet test Wms.PickList.Allocation.Tests/Wms.PickList.Allocation.Tests.csproj
