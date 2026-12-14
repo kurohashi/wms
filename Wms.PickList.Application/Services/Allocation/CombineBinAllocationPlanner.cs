@@ -1,348 +1,563 @@
 namespace Wms.PickList.Application.Services.Allocation;
 
+/// <summary>Which PRD rule set allocates a SKU (BA-03).</summary>
+public enum AllocationRuleSet
+{
+    /// <summary>Bulk = 1: attempts 0 to 3 (BA-10 to BA-31).</summary>
+    Bulk,
+
+    /// <summary>Bulk = 0, FROZEN or FRESH: attempts 0 and 1 (BA-40 to BA-42).</summary>
+    Standard
+}
+
 /// <summary>
-/// Combine Bin Allocation engine (DEMO-3). Pure and deterministic: no EF Core, no Wms.* types, no clock
-/// (the caller passes <c>today</c>). The same input always gives the same output; the last tie-breaks are
-/// BinId ascending, then BatchId ascending.
+/// One bin + batch row of stock for a single SKU.
 /// </summary>
-/// <remarks>
-/// Pipeline for one SKU:
-/// <list type="number">
-/// <item>Exclude expired batches and rows with no whole unit free (BA-01).</item>
-/// <item>Temperature filter: FROZEN SKUs use frozen bins only (no fallback); FRESH SKUs use fresh bins only
-/// and skip batches with less than <c>FreshMinRemainingShelfLifeDays</c> of shelf life left.</item>
-/// <item>Bulk = 1 (<see cref="BinAllocationRequest.IsBulk"/>): attempts 0, 1, 2, 3 in that fixed order; the
-/// first attempt that covers the full quantity wins and only attempt 3 may return less (shortfall).</item>
-/// <item>Bulk = 0: <see cref="PlanStandard"/>, the existing greedy order (picking bins first, then FEFO).</item>
-/// </list>
-/// </remarks>
+/// <param name="RowId">Opaque row key (LocationInventoryBatch.Id) used to map a planned line back to its stock row.</param>
+/// <param name="BinId">Bin the stock sits in. Every ordering ends with BinId ascending, then RowId ascending.</param>
+/// <param name="BatchId">The real batch; candidates are grouped by it (BA-02, BA-04).</param>
+/// <param name="BatchExpiry">Batch expiry; null never expires and sorts after every dated batch.</param>
+/// <param name="AvailableQty">Qty available for new orders in this row, after reservations ("full bin").</param>
+/// <param name="IsPickingBin">True for a picking bin (IsPickable); false for a storage bin (Q3).</param>
+/// <param name="Velocity">LifeTimeSoldQty of the SKU in this bin (Q4); higher is faster, missing is 0.</param>
+public sealed record CandidateBin(
+    long RowId,
+    long BinId,
+    long BatchId,
+    DateOnly? BatchExpiry,
+    decimal AvailableQty,
+    bool IsPickingBin,
+    decimal Velocity);
+
+/// <summary>What one order item needs from one SKU. <paramref name="Today"/> is passed in; the engine reads no clock.</summary>
+public sealed record PlanRequest(
+    decimal RequiredQty,
+    AllocationRuleSet RuleSet,
+    IReadOnlyList<CandidateBin> Candidates,
+    DateOnly Today);
+
+/// <summary>One planned line: take <paramref name="Qty"/> from the row, produced by <paramref name="Attempt"/>.</summary>
+public sealed record PlannedBinAllocation(
+    long RowId,
+    long BinId,
+    long BatchId,
+    decimal Qty,
+    int Attempt);
+
+/// <summary>The planned lines in emission order, plus whatever could not be covered.</summary>
+public sealed record PlanResult(
+    IReadOnlyList<PlannedBinAllocation> Lines,
+    decimal UnallocatedQty);
+
+/// <summary>
+/// Combine Bin Allocation engine (PRD "Combine Bin Allocation Strategy", section 4; DEMO-3).
+/// Pure and deterministic: base library only, no persistence or domain types and no clock. The same request
+/// always gives the same result; every ordering ends with BinId ascending, then RowId ascending.
+/// </summary>
 public static class CombineBinAllocationPlanner
 {
-    /// <summary>
-    /// Plans the allocation lines for one SKU.
-    /// </summary>
-    /// <param name="request">Required quantity, rule set and temperature class.</param>
-    /// <param name="candidates">Every bin + batch row of the SKU that is free for new orders.</param>
-    /// <param name="options">Storage-type codes and fresh shelf-life threshold.</param>
-    /// <param name="today">The current date; batches expiring before it are excluded.</param>
-    /// <returns>
-    /// The lines to allocate, all tagged with the attempt that produced them. Their quantities add up to
-    /// floor(<see cref="BinAllocationRequest.RequiredQty"/>) unless stock is short, which only attempt 3
-    /// (Bulk = 1) or the Bulk = 0 rules can return.
-    /// </returns>
-    public static IReadOnlyList<PlannedBinAllocation> Plan(
-        BinAllocationRequest request,
-        IEnumerable<BinAllocationCandidate> candidates,
-        CombineBinAllocationOptions options,
-        DateOnly today)
-    {
-        ArgumentNullException.ThrowIfNull(request);
-        ArgumentNullException.ThrowIfNull(candidates);
-        ArgumentNullException.ThrowIfNull(options);
-
-        var requiredQty = FloorQty(request.RequiredQty);
-        if (requiredQty <= 0)
-            return [];
-
-        // BA-01 first, then the temperature filter: nothing excluded here can reach any attempt.
-        var usable = ApplyTemperatureFilter(ExcludeUnusable(candidates, today), request, options, today);
-        if (usable.Count == 0)
-            return [];
-
-        if (!request.IsBulk)
-            return ToPlanned(PlanStandard(usable, requiredQty), request.Temperature, bulkAttempt: null);
-
-        // Bulk = 1: fixed order 0, 1, 2, 3. Stop at the first attempt whose lines add up to the full quantity.
-        var attempt0 = Attempt0SingleReserveBin(usable, requiredQty);
-        if (TotalQty(attempt0) == requiredQty)
-            return ToPlanned(attempt0, request.Temperature, bulkAttempt: 0);
-
-        var attempt1 = Attempt1SingleSellableBin(usable, requiredQty);
-        if (TotalQty(attempt1) == requiredQty)
-            return ToPlanned(attempt1, request.Temperature, bulkAttempt: 1);
-
-        var attempt2 = Attempt2CombinedReserveBins(usable, requiredQty);
-        if (TotalQty(attempt2) == requiredQty)
-            return ToPlanned(attempt2, request.Temperature, bulkAttempt: 2);
-
-        // Attempt 3 is the last resort and the only Bulk = 1 attempt allowed to return less than required.
-        var attempt3 = Attempt3AllSellableBins(usable, requiredQty);
-        return ToPlanned(attempt3, request.Temperature, bulkAttempt: 3);
-    }
+    /// <summary>Node budget for each subset search (Attempt 1 and Attempt 3).</summary>
+    public const int MaxSubsetNodes = 250_000;
 
     /// <summary>
-    /// BA-03: the Bulk = 1 rules apply only when the product is a bulk pick and the SKU is not FROZEN / FRESH.
+    /// BA-03: the Bulk = 1 rules apply only when the product is a bulk pick and the SKU is not FROZEN/FRESH.
     /// Everything else uses the Bulk = 0 rules.
     /// </summary>
-    public static bool UseBulkRules(bool isBulkPick, TemperatureClass temperature) =>
-        isBulkPick && temperature == TemperatureClass.Ambient;
+    public static AllocationRuleSet SelectRuleSet(bool isBulkPick, bool isTemperatureControlled) =>
+        isBulkPick && !isTemperatureControlled ? AllocationRuleSet.Bulk : AllocationRuleSet.Standard;
 
     /// <summary>
-    /// Derives the temperature class of a SKU from the storage types of the bins that hold it:
-    /// FROZEN if any bin is a frozen storage type, otherwise FRESH if any bin is a fresh storage type,
-    /// otherwise ambient.
+    /// Plans the allocation of <see cref="PlanRequest.RequiredQty"/> for one SKU.
+    /// BA-01: expired batches and empty rows are dropped first. BA-02: batches are worked closest expiry first.
+    /// BA-04: when a batch cannot cover the balance, the attempts run again on the next batch for what is left.
     /// </summary>
-    public static TemperatureClass ClassifyTemperature(
-        IEnumerable<BinAllocationCandidate> candidates,
-        CombineBinAllocationOptions options)
+    /// <exception cref="InvalidOperationException">The result breaks an engine invariant (an engine bug).</exception>
+    public static PlanResult Plan(PlanRequest request)
     {
-        ArgumentNullException.ThrowIfNull(candidates);
-        ArgumentNullException.ThrowIfNull(options);
-
-        var list = candidates.ToList();
-        if (list.Any(c => IsStorageTypeIn(c.StorageTypeCode, options.FrozenStorageTypeCodes)))
-            return TemperatureClass.Frozen;
-
-        if (list.Any(c => IsStorageTypeIn(c.StorageTypeCode, options.FreshStorageTypeCodes)))
-            return TemperatureClass.Fresh;
-
-        return TemperatureClass.Ambient;
-    }
-
-    /// <summary>
-    /// BA-01: drops expired batches (expiry before <paramref name="today"/>) and rows with less than one whole unit free.
-    /// </summary>
-    public static IReadOnlyList<BinAllocationCandidate> ExcludeUnusable(
-        IEnumerable<BinAllocationCandidate> candidates,
-        DateOnly today)
-    {
-        ArgumentNullException.ThrowIfNull(candidates);
-
-        return candidates
-            .Where(c => c is not null
-                        && FloorQty(c.AvailableQty) > 0
-                        && !(c.ExpiryDate is DateOnly expiry && expiry < today))
-            .ToList();
-    }
-
-    /// <summary>
-    /// Temperature filter, applied before any attempt.
-    /// FROZEN: keep only bins whose storage type is in <see cref="CombineBinAllocationOptions.FrozenStorageTypeCodes"/>.
-    /// There is no fallback to other bins, even if that leaves nothing to allocate.
-    /// FRESH: keep only bins whose storage type is in <see cref="CombineBinAllocationOptions.FreshStorageTypeCodes"/>
-    /// and drop batches whose expiry is earlier than today + <see cref="CombineBinAllocationOptions.FreshMinRemainingShelfLifeDays"/>.
-    /// Ambient: no filter.
-    /// </summary>
-    public static IReadOnlyList<BinAllocationCandidate> ApplyTemperatureFilter(
-        IEnumerable<BinAllocationCandidate> candidates,
-        BinAllocationRequest request,
-        CombineBinAllocationOptions options,
-        DateOnly today)
-    {
-        ArgumentNullException.ThrowIfNull(candidates);
         ArgumentNullException.ThrowIfNull(request);
-        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(request.Candidates);
 
-        switch (request.Temperature)
+        var requiredQty = EffectiveRequiredQty(request);
+
+        // BA-01: nothing expired or empty reaches any attempt.
+        var usable = request.Candidates
+            .Where(c => c is not null && c.AvailableQty > 0m && !IsExpired(c, request.Today))
+            .ToList();
+
+        // BA-02: batch by batch, closest expiry first.
+        var batches = usable
+            .GroupBy(c => c.BatchId)
+            .Select(g => g.ToList())
+            .OrderBy(batch => batch.Min(c => ExpiryKey(c)))
+            .ThenBy(batch => batch[0].BatchId)
+            .ToList();
+
+        var lines = new List<PlannedBinAllocation>();
+        var balance = requiredQty;
+
+        // BA-04: whatever a batch does not cover is carried to the next batch.
+        foreach (var batch in batches)
         {
-            case TemperatureClass.Frozen:
-            {
-                return candidates
-                    .Where(c => IsStorageTypeIn(c.StorageTypeCode, options.FrozenStorageTypeCodes))
-                    .ToList();
-            }
-            case TemperatureClass.Fresh:
-            {
-                // In Plan, expired batches are removed before this filter (BA-01) whatever this setting is.
-                var minExpiry = today.AddDays(options.FreshMinRemainingShelfLifeDays);
-                return candidates
-                    .Where(c => IsStorageTypeIn(c.StorageTypeCode, options.FreshStorageTypeCodes)
-                                && !(c.ExpiryDate is DateOnly expiry && expiry < minExpiry))
-                    .ToList();
-            }
-            default:
-                return candidates.ToList();
+            if (balance <= 0m)
+                break;
+
+            var batchLines = request.RuleSet == AllocationRuleSet.Bulk
+                ? PlanBulkBatch(batch, balance)
+                : PlanStandardBatch(batch, balance);
+
+            lines.AddRange(batchLines);
+            balance -= batchLines.Sum(l => l.Qty);
+        }
+
+        var result = new PlanResult(lines, balance);
+        AssertInvariants(request, result);
+        return result;
+    }
+
+    /// <summary>Bulk = 1 for one batch: stop at the first attempt that covers the balance.</summary>
+    private static IReadOnlyList<PlannedBinAllocation> PlanBulkBatch(IReadOnlyList<CandidateBin> batchBins, decimal balance)
+    {
+        // BA-10, Attempt 0: the balance needs every bin of the batch, so take them all in full.
+        if (balance >= batchBins.Sum(b => b.AvailableQty))
+            return TakeInFull(OrderForFill(batchBins), attempt: 0);
+
+        // BA-11 to BA-13, Attempt 1: a set of full bins adding up exactly to the balance.
+        var exactSet = TryAttempt1ExactFullBins(batchBins, balance);
+        if (exactSet is not null)
+            return TakeInFull(OrderForFill(exactSet), attempt: 1);
+
+        // BA-20 to BA-23, Attempt 2: storage bins in full, then the balance from picking bins.
+        var attempt2 = TryAttempt2StorageThenPicking(batchBins, balance);
+        if (attempt2 is not null)
+            return attempt2;
+
+        // BA-30 / BA-31, Attempt 3: minimum qty movement over all bins of the batch.
+        return Attempt3MinimumMovement(batchBins, balance);
+    }
+
+    /// <summary>
+    /// BA-11 / BA-12: searches the combinations of full bins whose qty adds up exactly to the balance, fewest bins
+    /// first (stops at the first size that has a solution). Ties: more picking bins, then higher total picking-bin
+    /// velocity, then higher total storage-bin velocity, then the smallest ascending BinId sequence.
+    /// Returns null when no set qualifies or the node budget runs out (BA-13: go to Attempt 2).
+    /// </summary>
+    private static IReadOnlyList<CandidateBin>? TryAttempt1ExactFullBins(IReadOnlyList<CandidateBin> batchBins, decimal balance)
+    {
+        var bins = batchBins
+            .OrderByDescending(b => b.AvailableQty)
+            .ThenBy(b => b.BinId)
+            .ThenBy(b => b.RowId)
+            .ToArray();
+
+        var prefix = new decimal[bins.Length + 1];
+        for (var i = 0; i < bins.Length; i++)
+            prefix[i + 1] = prefix[i] + bins[i].AvailableQty;
+
+        var state = new SearchState();
+        for (var size = 1; size <= bins.Length; size++)
+        {
+            SearchExact(bins, prefix, 0, size, balance, new List<CandidateBin>(size), state);
+
+            if (state.Exhausted)
+                return null;
+
+            if (state.Best is not null)
+                return state.Best;
+        }
+
+        return null;
+    }
+
+    private static void SearchExact(
+        CandidateBin[] bins,
+        decimal[] prefix,
+        int start,
+        int picksLeft,
+        decimal qtyLeft,
+        List<CandidateBin> chosen,
+        SearchState state)
+    {
+        if (!state.Tick())
+            return;
+
+        if (picksLeft == 0)
+        {
+            if (qtyLeft == 0m && (state.Best is null || CompareExactSets(chosen, state.Best) < 0))
+                state.Best = new List<CandidateBin>(chosen);
+
+            return;
+        }
+
+        // Bins are sorted qty high to low, so the last picksLeft bins are the smallest that can still be chosen.
+        if (bins.Length - start < picksLeft || prefix[bins.Length] - prefix[bins.Length - picksLeft] > qtyLeft)
+            return;
+
+        for (var i = start; i <= bins.Length - picksLeft; i++)
+        {
+            // The next picksLeft bins from i are the largest still selectable; later windows only get smaller.
+            if (prefix[i + picksLeft] - prefix[i] < qtyLeft)
+                break;
+
+            var qty = bins[i].AvailableQty;
+            if (qty > qtyLeft)
+                continue;
+
+            chosen.Add(bins[i]);
+            SearchExact(bins, prefix, i + 1, picksLeft - 1, qtyLeft - qty, chosen, state);
+            chosen.RemoveAt(chosen.Count - 1);
+
+            if (state.Exhausted)
+                return;
         }
     }
 
     /// <summary>
-    /// Bulk = 0 rules (unchanged behaviour): order by IsPickable descending, then ExpiryDate ascending,
-    /// then AvailableQty ascending (then BinId, BatchId), and take greedily across as many bins as needed.
-    /// May return less than <paramref name="requiredQty"/> when stock is short.
+    /// BA-20: storage bins sorted qty high to low, then velocity high to low. BA-21: in that order, take in full each
+    /// storage bin whose qty is below the balance; stop when the balance is less than the smallest storage bin left.
+    /// BA-22: if the balance is then less than the total qty in picking bins, take it from the picking bins sorted
+    /// qty low to high, then velocity high to low. BA-23: otherwise discard these picks and return null (Attempt 3).
     /// </summary>
-    public static IReadOnlyList<(BinAllocationCandidate Candidate, int Qty)> PlanStandard(
-        IReadOnlyList<BinAllocationCandidate> candidates,
-        int requiredQty)
+    private static IReadOnlyList<PlannedBinAllocation>? TryAttempt2StorageThenPicking(
+        IReadOnlyList<CandidateBin> batchBins,
+        decimal balance)
     {
-        ArgumentNullException.ThrowIfNull(candidates);
+        var storageBins = batchBins
+            .Where(b => !b.IsPickingBin)
+            .OrderByDescending(b => b.AvailableQty)
+            .ThenByDescending(b => b.Velocity)
+            .ThenBy(b => b.BinId)
+            .ThenBy(b => b.RowId)
+            .ToList();
 
-        var ordered = candidates
-            .OrderByDescending(c => c.IsPickable)
-            .ThenBy(c => ExpiryKey(c))
-            .ThenBy(c => c.AvailableQty)
-            .ThenBy(c => c.BinId)
-            .ThenBy(c => c.BatchId);
+        var lines = new List<PlannedBinAllocation>();
+        var remaining = balance;
 
-        return TakeGreedily(ordered, requiredQty);
-    }
-
-    /// <summary>
-    /// Bulk = 1, attempt 0: exactly one reserve bin (IsPickable == false) whose AvailableQty covers the
-    /// remaining quantity. FEFO: ExpiryDate ascending, then AvailableQty ascending (best fit), then BinId ascending.
-    /// Returns no line when no single reserve bin covers the quantity.
-    /// </summary>
-    public static IReadOnlyList<(BinAllocationCandidate Candidate, int Qty)> Attempt0SingleReserveBin(
-        IReadOnlyList<BinAllocationCandidate> candidates,
-        int remainingQty)
-    {
-        ArgumentNullException.ThrowIfNull(candidates);
-        if (remainingQty <= 0)
-            return [];
-
-        var bin = candidates
-            .Where(c => !c.IsPickable && FloorQty(c.AvailableQty) >= remainingQty)
-            .OrderBy(c => ExpiryKey(c))
-            .ThenBy(c => c.AvailableQty)
-            .ThenBy(c => c.BinId)
-            .ThenBy(c => c.BatchId)
-            .FirstOrDefault();
-
-        if (bin is null)
-            return [];
-
-        return [(bin, remainingQty)];
-    }
-
-    /// <summary>
-    /// Bulk = 1, attempt 1: exactly one sellable bin of any kind (picking or reserve) whose AvailableQty covers
-    /// the remaining quantity. FEFO: ExpiryDate ascending, then AvailableQty ascending (best fit), then BinId ascending.
-    /// Returns no line when no single bin covers the quantity.
-    /// </summary>
-    public static IReadOnlyList<(BinAllocationCandidate Candidate, int Qty)> Attempt1SingleSellableBin(
-        IReadOnlyList<BinAllocationCandidate> candidates,
-        int remainingQty)
-    {
-        ArgumentNullException.ThrowIfNull(candidates);
-        if (remainingQty <= 0)
-            return [];
-
-        var bin = candidates
-            .Where(c => FloorQty(c.AvailableQty) >= remainingQty)
-            .OrderBy(c => ExpiryKey(c))
-            .ThenBy(c => c.AvailableQty)
-            .ThenBy(c => c.BinId)
-            .ThenBy(c => c.BatchId)
-            .FirstOrDefault();
-
-        if (bin is null)
-            return [];
-
-        return [(bin, remainingQty)];
-    }
-
-    /// <summary>
-    /// Bulk = 1, attempt 2: several reserve bins (IsPickable == false) combined in FEFO order
-    /// (ExpiryDate ascending, then AvailableQty ascending, then BinId ascending). Runs only when the total
-    /// reserve stock covers the remaining quantity; otherwise returns no line.
-    /// </summary>
-    public static IReadOnlyList<(BinAllocationCandidate Candidate, int Qty)> Attempt2CombinedReserveBins(
-        IReadOnlyList<BinAllocationCandidate> candidates,
-        int remainingQty)
-    {
-        ArgumentNullException.ThrowIfNull(candidates);
-        if (remainingQty <= 0)
-            return [];
-
-        var reserveBins = candidates.Where(c => !c.IsPickable).ToList();
-        var reserveTotal = reserveBins.Sum(c => (long)FloorQty(c.AvailableQty));
-        if (reserveTotal < remainingQty)
-            return [];
-
-        var ordered = reserveBins
-            .OrderBy(c => ExpiryKey(c))
-            .ThenBy(c => c.AvailableQty)
-            .ThenBy(c => c.BinId)
-            .ThenBy(c => c.BatchId);
-
-        return TakeGreedily(ordered, remainingQty);
-    }
-
-    /// <summary>
-    /// Bulk = 1, attempt 3: all sellable bins combined. FEFO: ExpiryDate ascending, then reserve bins before
-    /// picking bins at equal expiry, then AvailableQty ascending, then BinId ascending. The only attempt that
-    /// may return less than the remaining quantity (shortfall).
-    /// </summary>
-    public static IReadOnlyList<(BinAllocationCandidate Candidate, int Qty)> Attempt3AllSellableBins(
-        IReadOnlyList<BinAllocationCandidate> candidates,
-        int remainingQty)
-    {
-        ArgumentNullException.ThrowIfNull(candidates);
-
-        var ordered = candidates
-            .OrderBy(c => ExpiryKey(c))
-            .ThenBy(c => c.IsPickable)
-            .ThenBy(c => c.AvailableQty)
-            .ThenBy(c => c.BinId)
-            .ThenBy(c => c.BatchId);
-
-        return TakeGreedily(ordered, remainingQty);
-    }
-
-    /// <summary>Floors a quantity to whole units; negative and fractional-only quantities become zero.</summary>
-    public static int FloorQty(decimal qty)
-    {
-        if (qty <= 0m)
-            return 0;
-
-        var floored = decimal.Floor(qty);
-        return floored >= int.MaxValue ? int.MaxValue : (int)floored;
-    }
-
-    private static DateOnly ExpiryKey(BinAllocationCandidate candidate) =>
-        candidate.ExpiryDate ?? DateOnly.MaxValue;
-
-    private static int TotalQty(IReadOnlyList<(BinAllocationCandidate Candidate, int Qty)> takes) =>
-        takes.Sum(t => t.Qty);
-
-    private static List<(BinAllocationCandidate Candidate, int Qty)> TakeGreedily(
-        IEnumerable<BinAllocationCandidate> ordered,
-        int requiredQty)
-    {
-        var takes = new List<(BinAllocationCandidate Candidate, int Qty)>();
-        var remaining = requiredQty;
-
-        foreach (var candidate in ordered)
+        for (var i = 0; i < storageBins.Count; i++)
         {
-            if (remaining <= 0)
+            var smallestLeft = storageBins.Skip(i).Min(b => b.AvailableQty);
+            if (remaining < smallestLeft)
                 break;
 
-            var take = Math.Min(FloorQty(candidate.AvailableQty), remaining);
-            if (take <= 0)
+            var bin = storageBins[i];
+            if (bin.AvailableQty < remaining)
+            {
+                lines.Add(Line(bin, bin.AvailableQty, attempt: 2));
+                remaining -= bin.AvailableQty;
+            }
+        }
+
+        var pickingBins = batchBins
+            .Where(b => b.IsPickingBin)
+            .OrderBy(b => b.AvailableQty)
+            .ThenByDescending(b => b.Velocity)
+            .ThenBy(b => b.BinId)
+            .ThenBy(b => b.RowId)
+            .ToList();
+
+        if (remaining >= pickingBins.Sum(b => b.AvailableQty))
+            return null;
+
+        lines.AddRange(FillInOrder(pickingBins, remaining, attempt: 2));
+        return lines;
+    }
+
+    /// <summary>
+    /// BA-30 / BA-31 (Q1): over all bins of the batch, choose the set with the smallest total qty that still covers
+    /// the balance. Ties: more picking bins, then higher total velocity, then the smaller largest-bin qty, then the
+    /// smallest ascending BinId sequence. The set is filled storage bins first (qty high to low), then picking bins
+    /// (qty low to high), so only the last bin filled is partial. The greedy fill-order cover seeds the search, so a
+    /// valid set exists even if the node budget runs out.
+    /// </summary>
+    private static IReadOnlyList<PlannedBinAllocation> Attempt3MinimumMovement(
+        IReadOnlyList<CandidateBin> batchBins,
+        decimal balance)
+    {
+        var bins = batchBins
+            .OrderByDescending(b => b.AvailableQty)
+            .ThenBy(b => b.BinId)
+            .ThenBy(b => b.RowId)
+            .ToArray();
+
+        var suffix = new decimal[bins.Length + 1];
+        for (var i = bins.Length - 1; i >= 0; i--)
+            suffix[i] = suffix[i + 1] + bins[i].AvailableQty;
+
+        var seed = new List<CandidateBin>();
+        var seedTotal = 0m;
+        foreach (var bin in OrderForFill(batchBins))
+        {
+            if (seedTotal >= balance)
+                break;
+
+            seed.Add(bin);
+            seedTotal += bin.AvailableQty;
+        }
+
+        var state = new SearchState { Best = seed, BestTotal = seedTotal };
+        SearchCover(bins, suffix, 0, 0m, balance, new List<CandidateBin>(), state);
+
+        return FillInOrder(OrderForFill(state.Best!), balance, attempt: 3);
+    }
+
+    private static void SearchCover(
+        CandidateBin[] bins,
+        decimal[] suffix,
+        int start,
+        decimal total,
+        decimal balance,
+        List<CandidateBin> chosen,
+        SearchState state)
+    {
+        if (!state.Tick())
+            return;
+
+        if (total >= balance)
+        {
+            if (total < state.BestTotal
+                || (total == state.BestTotal && CompareCoverSets(chosen, state.Best!) < 0))
+            {
+                state.Best = new List<CandidateBin>(chosen);
+                state.BestTotal = total;
+            }
+
+            // Adding a bin only moves more qty.
+            return;
+        }
+
+        for (var i = start; i < bins.Length; i++)
+        {
+            // Bins are sorted qty high to low, so what is left from i on only shrinks.
+            if (total + suffix[i] < balance)
+                break;
+
+            var next = total + bins[i].AvailableQty;
+            if (next > state.BestTotal)
                 continue;
 
-            takes.Add((candidate, take));
+            chosen.Add(bins[i]);
+            SearchCover(bins, suffix, i + 1, next, balance, chosen, state);
+            chosen.RemoveAt(chosen.Count - 1);
+
+            if (state.Exhausted)
+                return;
+        }
+    }
+
+    /// <summary>
+    /// Bulk = 0 for one batch. BA-40, Attempt 0: same as BA-10. BA-41 / BA-42, Attempt 1: bins sorted qty low to
+    /// high, then picking bins first, then velocity high to low, taken from the top until the balance is met;
+    /// only the last bin is partial.
+    /// </summary>
+    private static IReadOnlyList<PlannedBinAllocation> PlanStandardBatch(IReadOnlyList<CandidateBin> batchBins, decimal balance)
+    {
+        var ordered = batchBins
+            .OrderBy(b => b.AvailableQty)
+            .ThenByDescending(b => b.IsPickingBin)
+            .ThenByDescending(b => b.Velocity)
+            .ThenBy(b => b.BinId)
+            .ThenBy(b => b.RowId)
+            .ToList();
+
+        if (balance >= ordered.Sum(b => b.AvailableQty))
+            return TakeInFull(ordered, attempt: 0);
+
+        return FillInOrder(ordered, balance, attempt: 1);
+    }
+
+    /// <summary>
+    /// Checks the engine's own output: lines plus unallocated equal the required qty, every line is positive and
+    /// within its row's available qty, and no line comes from an expired batch.
+    /// </summary>
+    private static void AssertInvariants(PlanRequest request, PlanResult result)
+    {
+        var requiredQty = EffectiveRequiredQty(request);
+
+        if (result.UnallocatedQty < 0m)
+            throw new InvalidOperationException($"Combine bin allocation over-allocated: unallocated qty {result.UnallocatedQty}.");
+
+        var allocatedQty = result.Lines.Sum(l => l.Qty);
+        if (allocatedQty + result.UnallocatedQty != requiredQty)
+        {
+            throw new InvalidOperationException(
+                $"Combine bin allocation lost qty: allocated {allocatedQty} + unallocated {result.UnallocatedQty} != required {requiredQty}.");
+        }
+
+        var candidatesByRowId = request.Candidates
+            .Where(c => c is not null)
+            .GroupBy(c => c.RowId)
+            .ToDictionary(g => g.Key, g => g.First());
+
+        foreach (var rowLines in result.Lines.GroupBy(l => l.RowId))
+        {
+            if (!candidatesByRowId.TryGetValue(rowLines.Key, out var candidate))
+                throw new InvalidOperationException($"Combine bin allocation planned unknown row {rowLines.Key}.");
+
+            if (rowLines.Any(l => l.Qty <= 0m))
+                throw new InvalidOperationException($"Combine bin allocation planned a non-positive qty for row {rowLines.Key}.");
+
+            if (rowLines.Sum(l => l.Qty) > candidate.AvailableQty)
+                throw new InvalidOperationException($"Combine bin allocation took more than row {rowLines.Key} holds.");
+
+            if (IsExpired(candidate, request.Today))
+                throw new InvalidOperationException($"Combine bin allocation planned expired row {rowLines.Key}.");
+        }
+    }
+
+    private static decimal EffectiveRequiredQty(PlanRequest request) =>
+        request.RequiredQty > 0m ? request.RequiredQty : 0m;
+
+    private static bool IsExpired(CandidateBin candidate, DateOnly today) =>
+        candidate.BatchExpiry is DateOnly expiry && expiry < today;
+
+    private static DateOnly ExpiryKey(CandidateBin candidate) =>
+        candidate.BatchExpiry ?? DateOnly.MaxValue;
+
+    /// <summary>Q1 fill order: storage bins qty high to low, then picking bins qty low to high.</summary>
+    private static List<CandidateBin> OrderForFill(IEnumerable<CandidateBin> bins)
+    {
+        var list = bins.ToList();
+
+        var storageBins = list
+            .Where(b => !b.IsPickingBin)
+            .OrderByDescending(b => b.AvailableQty)
+            .ThenByDescending(b => b.Velocity)
+            .ThenBy(b => b.BinId)
+            .ThenBy(b => b.RowId);
+
+        var pickingBins = list
+            .Where(b => b.IsPickingBin)
+            .OrderBy(b => b.AvailableQty)
+            .ThenByDescending(b => b.Velocity)
+            .ThenBy(b => b.BinId)
+            .ThenBy(b => b.RowId);
+
+        return storageBins.Concat(pickingBins).ToList();
+    }
+
+    private static List<PlannedBinAllocation> TakeInFull(IEnumerable<CandidateBin> bins, int attempt) =>
+        bins.Select(b => Line(b, b.AvailableQty, attempt)).ToList();
+
+    private static List<PlannedBinAllocation> FillInOrder(IEnumerable<CandidateBin> ordered, decimal balance, int attempt)
+    {
+        var lines = new List<PlannedBinAllocation>();
+        var remaining = balance;
+
+        foreach (var bin in ordered)
+        {
+            if (remaining <= 0m)
+                break;
+
+            var take = Math.Min(bin.AvailableQty, remaining);
+            if (take <= 0m)
+                continue;
+
+            lines.Add(Line(bin, take, attempt));
             remaining -= take;
         }
 
-        return takes;
+        return lines;
     }
 
-    private static IReadOnlyList<PlannedBinAllocation> ToPlanned(
-        IReadOnlyList<(BinAllocationCandidate Candidate, int Qty)> takes,
-        TemperatureClass temperature,
-        int? bulkAttempt)
-    {
-        var strategyCode = AllocationStrategyCodes.For(temperature, bulkAttempt);
+    private static PlannedBinAllocation Line(CandidateBin bin, decimal qty, int attempt) =>
+        new(bin.RowId, bin.BinId, bin.BatchId, qty, attempt);
 
-        return takes
-            .Where(t => t.Qty > 0)
-            .Select(t => new PlannedBinAllocation(t.Candidate, t.Qty, bulkAttempt, strategyCode))
-            .ToList();
+    /// <summary>BA-12 ranking; negative when <paramref name="a"/> is the better set.</summary>
+    private static int CompareExactSets(IReadOnlyList<CandidateBin> a, IReadOnlyList<CandidateBin> b)
+    {
+        var result = a.Count.CompareTo(b.Count);
+        if (result != 0)
+            return result;
+
+        result = PickingCount(b).CompareTo(PickingCount(a));
+        if (result != 0)
+            return result;
+
+        result = TotalVelocity(b, picking: true).CompareTo(TotalVelocity(a, picking: true));
+        if (result != 0)
+            return result;
+
+        result = TotalVelocity(b, picking: false).CompareTo(TotalVelocity(a, picking: false));
+        if (result != 0)
+            return result;
+
+        return CompareIdSequences(a, b);
     }
 
-    private static bool IsStorageTypeIn(string? storageTypeCode, IReadOnlyCollection<string>? codes)
+    /// <summary>BA-31 ranking for sets with the same total qty; negative when <paramref name="a"/> is the better set.</summary>
+    private static int CompareCoverSets(IReadOnlyList<CandidateBin> a, IReadOnlyList<CandidateBin> b)
     {
-        if (string.IsNullOrWhiteSpace(storageTypeCode) || codes is null || codes.Count == 0)
-            return false;
+        var result = PickingCount(b).CompareTo(PickingCount(a));
+        if (result != 0)
+            return result;
 
-        var code = storageTypeCode.Trim();
-        foreach (var candidateCode in codes)
+        result = (TotalVelocity(b, picking: true) + TotalVelocity(b, picking: false))
+            .CompareTo(TotalVelocity(a, picking: true) + TotalVelocity(a, picking: false));
+        if (result != 0)
+            return result;
+
+        result = a.Max(c => c.AvailableQty).CompareTo(b.Max(c => c.AvailableQty));
+        if (result != 0)
+            return result;
+
+        return CompareIdSequences(a, b);
+    }
+
+    private static int PickingCount(IReadOnlyList<CandidateBin> set) =>
+        set.Count(c => c.IsPickingBin);
+
+    private static decimal TotalVelocity(IReadOnlyList<CandidateBin> set, bool picking) =>
+        set.Where(c => c.IsPickingBin == picking).Sum(c => c.Velocity);
+
+    /// <summary>Last tie-breaks: the ascending BinId sequence, then the ascending RowId sequence.</summary>
+    private static int CompareIdSequences(IReadOnlyList<CandidateBin> a, IReadOnlyList<CandidateBin> b)
+    {
+        var result = CompareSequences(
+            a.Select(c => c.BinId).OrderBy(id => id).ToList(),
+            b.Select(c => c.BinId).OrderBy(id => id).ToList());
+        if (result != 0)
+            return result;
+
+        return CompareSequences(
+            a.Select(c => c.RowId).OrderBy(id => id).ToList(),
+            b.Select(c => c.RowId).OrderBy(id => id).ToList());
+    }
+
+    private static int CompareSequences(List<long> a, List<long> b)
+    {
+        for (var i = 0; i < Math.Min(a.Count, b.Count); i++)
         {
-            if (candidateCode is not null
-                && string.Equals(candidateCode.Trim(), code, StringComparison.OrdinalIgnoreCase))
-                return true;
+            var result = a[i].CompareTo(b[i]);
+            if (result != 0)
+                return result;
         }
 
-        return false;
+        return a.Count.CompareTo(b.Count);
+    }
+
+    /// <summary>Best set found so far plus the shared node budget of one subset search.</summary>
+    private sealed class SearchState
+    {
+        public List<CandidateBin>? Best { get; set; }
+
+        public decimal BestTotal { get; set; }
+
+        public int Visited { get; private set; }
+
+        public bool Exhausted { get; private set; }
+
+        public bool Tick()
+        {
+            if (Exhausted)
+                return false;
+
+            Visited++;
+            if (Visited > MaxSubsetNodes)
+            {
+                Exhausted = true;
+                return false;
+            }
+
+            return true;
+        }
     }
 }

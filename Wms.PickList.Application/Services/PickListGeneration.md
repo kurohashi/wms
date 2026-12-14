@@ -43,7 +43,6 @@ Before pick list generation:
 
 1. **`WmsOrder` + `WmsOrderItem`** rows must exist.
 2. **`OrderInventoryAllocationService.AllocateAsync`** must have created **`InventoryAllocation`** rows (unlinked — `PickListItemId == null`) for order items. This happens automatically after `SaveOrderCommand` via `OrderInventoryAllocationBackgroundService`.
-   Bin and batch selection (for `AllocateAsync` and `AllocateShortfallAsync`) is made by the pure `Services/Allocation/CombineBinAllocationPlanner` (Combine Bin Allocation Strategy): expired batches out; FROZEN / FRESH SKUs (bin storage type in `PickListSettings.FrozenStorageTypeCodes` / `FreshStorageTypeCodes`) use only matching bins and the Bulk = 0 rules; `Product.IsBulkPick` ambient SKUs run attempts 0–3 (one reserve bin → one bin → reserve bins combined → all bins combined, the only attempt that may be short). `InventoryAllocation.StrategyUsed` records the rule and attempt (`FEFO_BULK_A0`…`FEFO_BULK_A3`, `FEFO_STD`, `FEFO_FROZEN_STD`, `FEFO_FRESH_STD`). Tests: `Wms.PickList.Allocation.Tests`.
 3. For **route** orders: order should be linked via **`RouteOrder`** and route should have **`RouteBinAssignment`** (from `ProcessOrderDispatchCommand`).
 
 Generation **reads** existing allocations; it does not call `AllocateAsync` except in the short-pick **route** flow (`GenerateShortPickListForRouteCommand` calls `AllocateShortfallAsync` before queuing).

@@ -11,8 +11,7 @@
 	<!--
 		Wms.PickList.Application cannot build in this repository (Wms.Domain, Wms.Persistence,
 		Wms.Infrastructure, Wms.Work.Application, Wms.Inventory.Application and the Dit.* packages are
-		not in it), so the pure allocation engine is compiled straight into this test assembly instead of
-		being referenced. The engine uses only the .NET base library.
+		not in it), so the pure allocation engine source is compiled straight into this test assembly.
 	-->
 	<ItemGroup>
 		<Compile Include="..\Wms.PickList.Application\Services\Allocation\**\*.cs" Link="Allocation\%(RecursiveDir)%(Filename)%(Extension)" />
@@ -29,7 +28,6 @@
 
 	<ItemGroup>
 		<Using Include="Xunit" />
-		<Using Include="Wms.PickList.Application.Services.Allocation" />
 	</ItemGroup>
 
 </Project>
