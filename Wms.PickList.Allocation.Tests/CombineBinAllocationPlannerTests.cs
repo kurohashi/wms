@@ -1,19 +1,22 @@
-using System.Security.Cryptography;
-using System.Text;
 using Wms.PickList.Application.Services.Allocation;
 using Xunit;
 
 namespace Wms.PickList.Allocation.Tests;
 
-// DEMO-3: Combine Bin Allocation Strategy (PRD section 4).
+// DEMO-3: Combine Bin Allocation Strategy (PRD section 4). One fact per acceptance criterion, named after its ID.
 // Default fixture unless stated: one SKU, one unexpired batch, equal velocity, Bulk = 1,
 // bins P1 40, P2 30, S1 100, S2 60 (P = picking bin, S = storage bin).
+//
+// Ids are chosen so the final tie-break (BinId ascending) and BatchId order can never explain a result by accident:
+// the bin a rule should pick has the higher BinId, and the earlier-expiring batch has the higher BatchId.
 public class CombineBinAllocationPlannerTests
 {
     private static readonly DateOnly Today = new(2026, 12, 14);
-    private static readonly Guid BatchEarly = Id("batch-early");
-    private static readonly Guid BatchLate = Id("batch-late");
-    private static readonly Guid BatchExpired = Id("batch-expired");
+
+    private const long BatchLate = 10;
+    private const long BatchEarly = 20;
+    private const long BatchExpired = 5;
+
     private static readonly DateOnly EarlyExpiry = new(2027, 1, 31);
     private static readonly DateOnly LateExpiry = new(2027, 6, 30);
 
@@ -246,11 +249,12 @@ public class CombineBinAllocationPlannerTests
     [Fact]
     public void AC16_RuleSetChoice_Bulk1OnlyForBulkPickWithoutStorageType()
     {
+        var chillerStorageType = new Guid("6f1c2a4e-0000-4000-8000-00000000c41e");
         var plain = new[] { Bin("S1", 100m, picking: false), Bin("P1", 40m, picking: true) };
         var chilled = new[]
         {
             Bin("S1", 100m, picking: false),
-            Bin("P1", 40m, picking: true, storageType: Id("storage-type-chiller")),
+            Bin("P1", 40m, picking: true, storageType: chillerStorageType),
         };
 
         Assert.False(CombineBinAllocationPlanner.IsFrozenOrFresh(plain));
@@ -276,18 +280,37 @@ public class CombineBinAllocationPlannerTests
         Bin("S2", 60m, picking: false),
     };
 
+    /// <summary>Fixed bin ids. The bin a rule should choose always has the higher id of any tied pair.</summary>
+    private static long BinId(string label) => label switch
+    {
+        "S1" => 101,
+        "S2" => 102,
+        "S7" => 107,
+        "S9" => 109,
+        "P1" => 201,
+        "P2" => 202,
+        "P7" => 207,
+        "P9" => 209,
+        "L100" => 300,
+        "E70" => 301,
+        "E30" => 302,
+        "X100" => 400,
+        "U60" => 401,
+        _ => throw new ArgumentOutOfRangeException(nameof(label), label, "Unknown bin label."),
+    };
+
     private static CandidateBin Bin(
         string label,
         decimal qty,
         bool picking,
         decimal velocity = 1m,
-        Guid? batch = null,
+        long batch = BatchEarly,
         DateOnly? expiry = null,
         Guid? storageType = null)
         => new CandidateBin(
-            RowKey: label,
-            BinId: Id(label),
-            BatchId: batch ?? BatchEarly,
+            RowKey: 10_000 + BinId(label),
+            BinId: BinId(label),
+            BatchId: batch,
             BatchExpiry: expiry ?? EarlyExpiry,
             AvailableQty: qty,
             IsPickingBin: picking,
@@ -301,13 +324,14 @@ public class CombineBinAllocationPlannerTests
             Candidates: bins,
             Today: Today));
 
-    private static (Guid BinId, Guid BatchId, decimal Qty, AllocationAttempt Attempt) Line(
-        string label, decimal qty, AllocationAttempt attempt, Guid? batch = null)
-        => (Id(label), batch ?? BatchEarly, qty, attempt);
+    private static (long BinId, long BatchId, decimal Qty, AllocationAttempt Attempt) Line(
+        string label, decimal qty, AllocationAttempt attempt, long batch = BatchEarly)
+        => (BinId(label), batch, qty, attempt);
 
+    /// <summary>Asserts the planned lines exactly: BinId, BatchId, Qty and Attempt of every line, in any order.</summary>
     private static void AssertLines(
         PlanResult result,
-        params (Guid BinId, Guid BatchId, decimal Qty, AllocationAttempt Attempt)[] expected)
+        params (long BinId, long BatchId, decimal Qty, AllocationAttempt Attempt)[] expected)
     {
         var actual = result.Lines
             .Select(l => (l.BinId, l.BatchId, l.Qty, l.Attempt))
@@ -319,7 +343,4 @@ public class CombineBinAllocationPlannerTests
 
         Assert.Equal(want, actual);
     }
-
-    private static Guid Id(string label)
-        => new(MD5.HashData(Encoding.UTF8.GetBytes(label)));
 }

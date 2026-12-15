@@ -107,9 +107,10 @@ public static class CombineBinAllocationPlanner
 
         EnsureValidCandidates(request.Candidates);
 
-        // BA-01: nothing expired or empty reaches any attempt.
+        // BA-01: nothing expired or empty reaches any attempt. Every candidate with BatchExpiry < request.Today or
+        // AvailableQty <= 0 is removed here. A null expiry never expires (the lifted comparison is false).
         var usable = request.Candidates
-            .Where(c => c.AvailableQty > 0m && !IsExpired(c, request.Today))
+            .Where(c => !(c.BatchExpiry < request.Today) && !(c.AvailableQty <= 0m))
             .ToList();
 
         // BA-02: batch by batch, closest expiry first. A later batch is never preferred for a better bin match.
@@ -481,9 +482,6 @@ public static class CombineBinAllocationPlanner
 
     private static PlanLine Line(CandidateBin bin, decimal qty, AllocationAttempt attempt) =>
         new(bin.RowKey, bin.BinId, bin.BatchId, qty, attempt);
-
-    private static bool IsExpired(CandidateBin candidate, DateOnly today) =>
-        candidate.BatchExpiry is DateOnly expiry && expiry < today;
 
     private static void EnsureValidCandidates(IReadOnlyList<CandidateBin> candidates)
     {
