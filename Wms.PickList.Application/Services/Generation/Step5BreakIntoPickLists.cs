@@ -607,10 +607,16 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
     /// <para>DEMO-5 Cluster to Route (CR-03/CR-04): one pick list per cluster bin (From) that serves several drop-off
     /// points. A change of DropLocationId (route) or of order priority does NOT start a new pick list; a change of
     /// From bin, storage type, skill or cluster flag does.</para>
-    /// MaxUniqueSkus and weight limits are applied separately by <see cref="BuildPickListDrafts"/> in both modes.
+    /// In both modes a new pick list also starts when <paramref name="uniqueSkusInCurrent"/> (unique SKUs with this
+    /// line added) exceeds <paramref name="maxUniqueSkus"/>. Weight limits are applied by <see cref="BuildPickListDrafts"/>.
     /// </summary>
-    internal static bool ShouldStartNewPickList(PickListSplitKey? previous, PickListSplitKey current, bool isClusterToRoute) =>
-        ClusterToRouteRules.ShouldStartNewPickList(previous, current, isClusterToRoute);
+    internal static bool ShouldStartNewPickList(
+        PickListSplitKey? previous,
+        PickListSplitKey current,
+        int uniqueSkusInCurrent,
+        int maxUniqueSkus,
+        bool isClusterToRoute) =>
+        ClusterToRouteRules.ShouldStartNewPickList(previous, current, uniqueSkusInCurrent, maxUniqueSkus, isClusterToRoute);
 
     /// <summary>
     /// DEMO-5 (CR-04 / AC-24): the drop-off points of one pick list, with the quantity for each, in first-seen order.
@@ -650,12 +656,10 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
 
             while (remainingQty > 0)
             {
-                var keyChanged = current is null
-                                 || ShouldStartNewPickList(currentKey, SplitKeyOf(line), isClusterToRoute);
-
-                var skuLimitExceeded = current is not null
-                                      && !currentUniqueSkus.Contains(line.SkuId)
-                                      && currentUniqueSkus.Count >= effectiveMaxSkus;
+                // DEMO-5: one rule decides the split (key change or MaxUniqueSkus reached) in both modes.
+                var uniqueSkusWithLine = currentUniqueSkus.Count + (currentUniqueSkus.Contains(line.SkuId) ? 0 : 1);
+                var needNewPickList = current is null
+                                      || ShouldStartNewPickList(currentKey, SplitKeyOf(line), uniqueSkusWithLine, effectiveMaxSkus, isClusterToRoute);
 
                 var capacity = line.SkillCapacity;
 
@@ -664,8 +668,6 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
 
                 // #PicklistWeight_New: Total accumulated weight check
                 var currentTotalWeight = current?.Lines.Sum(l => l.TotalWeight) ?? 0m;
-
-                var needNewPickList = keyChanged || skuLimitExceeded;
 
                 if (needNewPickList)
                 {

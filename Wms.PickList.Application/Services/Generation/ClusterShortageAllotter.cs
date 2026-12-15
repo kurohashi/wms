@@ -208,6 +208,27 @@ internal static class ClusterToRouteRules
     }
 
     /// <summary>
+    /// The full Step 5 split decision: <see cref="ShouldStartNewPickList(PickListSplitKey?, PickListSplitKey, bool)"/>
+    /// plus the MaxUniqueSkus limit, which applies in both modes. <paramref name="uniqueSkusInCurrent"/> is the
+    /// number of unique SKUs the current pick list would hold with the current line added. A new pick list starts
+    /// when that number exceeds <paramref name="maxUniqueSkus"/> (0 or less = no limit).
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="uniqueSkusInCurrent"/> is negative.</exception>
+    internal static bool ShouldStartNewPickList(
+        PickListSplitKey? previous,
+        PickListSplitKey current,
+        int uniqueSkusInCurrent,
+        int maxUniqueSkus,
+        bool isClusterToRoute)
+    {
+        if (uniqueSkusInCurrent < 0)
+            throw new ArgumentOutOfRangeException(nameof(uniqueSkusInCurrent), uniqueSkusInCurrent, "Unique SKU count cannot be negative.");
+
+        return ShouldStartNewPickList(previous, current, isClusterToRoute)
+               || (maxUniqueSkus > 0 && uniqueSkusInCurrent > maxUniqueSkus);
+    }
+
+    /// <summary>
     /// CR-04 / AC-24: the drop-off points of one pick list, with the quantity for each, in first-seen order.
     /// </summary>
     internal static IReadOnlyList<DropOffPoint> SummarizeDropOffPoints(IEnumerable<(long? DropLocationId, decimal Quantity)> lines) =>

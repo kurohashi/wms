@@ -216,7 +216,95 @@ public class Step5SplitRuleTests
             ClusterToRouteRules.SummarizeDropOffPoints(picked.Select(a => ((long?)drops[a.OrderId], a.AllottedQuantity))));
     }
 
+    // ------------------------------------------- MaxUniqueSkus (plan: ShouldStartNewPickList with the SKU limit)
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SameKey_UniqueSkusWithinLimit_KeepsTheCurrentPickList(bool isClusterToRoute)
+    {
+        Assert.False(ClusterToRouteRules.ShouldStartNewPickList(Key(), Key(), uniqueSkusInCurrent: 30, maxUniqueSkus: 30, isClusterToRoute));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SameKey_MaxUniqueSkusReached_StartsNewPickList(bool isClusterToRoute)
+    {
+        Assert.True(ClusterToRouteRules.ShouldStartNewPickList(Key(), Key(), uniqueSkusInCurrent: 31, maxUniqueSkus: 30, isClusterToRoute));
+    }
+
+    [Fact]
+    public void SwitchOn_OnlyDropLocationDiffers_WithinSkuLimit_KeepsTheCurrentPickList()
+    {
+        Assert.False(ClusterToRouteRules.ShouldStartNewPickList(
+            Key(drop: 501), Key(drop: 502), uniqueSkusInCurrent: 2, maxUniqueSkus: 30, isClusterToRoute: true));
+    }
+
+    [Fact]
+    public void SwitchOff_DropLocationChange_WithinSkuLimit_StillStartsNewPickList()
+    {
+        Assert.True(ClusterToRouteRules.ShouldStartNewPickList(
+            Key(drop: 501), Key(drop: 502), uniqueSkusInCurrent: 1, maxUniqueSkus: 30, isClusterToRoute: false));
+    }
+
+    [Fact]
+    public void MaxUniqueSkusZeroOrLess_MeansNoLimit()
+    {
+        Assert.False(ClusterToRouteRules.ShouldStartNewPickList(Key(), Key(), uniqueSkusInCurrent: 500, maxUniqueSkus: 0, isClusterToRoute: true));
+        Assert.False(ClusterToRouteRules.ShouldStartNewPickList(Key(), Key(), uniqueSkusInCurrent: 500, maxUniqueSkus: -1, isClusterToRoute: false));
+    }
+
+    [Fact]
+    public void NegativeUniqueSkuCount_Throws()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            ClusterToRouteRules.ShouldStartNewPickList(Key(), Key(), uniqueSkusInCurrent: -1, maxUniqueSkus: 30, isClusterToRoute: true));
+    }
+
+    [Fact]
+    public void SwitchOn_OneClusterBinThreeRoutesThreeSkus_MaxTwoSkus_SplitsIntoTwoMultiDropPickLists()
+    {
+        // Same cluster bin, three drops and three SKUs: the drop changes never split, the SKU limit does.
+        var lines = new (PickListSplitKey Key, long SkuId)[]
+        {
+            (Key(drop: 501), 100),
+            (Key(drop: 502), 100),
+            (Key(drop: 502), 200),
+            (Key(drop: 503), 300)
+        };
+
+        Assert.Equal(2, CountPickListsWithSkuLimit(lines, maxUniqueSkus: 2, isClusterToRoute: true));
+        Assert.Equal(1, CountPickListsWithSkuLimit(lines, maxUniqueSkus: 30, isClusterToRoute: true));
+        Assert.Equal(3, CountPickListsWithSkuLimit(lines, maxUniqueSkus: 30, isClusterToRoute: false));
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    // Mirrors Step5BreakIntoPickLists.BuildPickListDrafts: the unique-SKU count includes the current line's SKU.
+    private static int CountPickListsWithSkuLimit(
+        IEnumerable<(PickListSplitKey Key, long SkuId)> lines,
+        int maxUniqueSkus,
+        bool isClusterToRoute)
+    {
+        PickListSplitKey? previous = null;
+        var skus = new HashSet<long>();
+        var count = 0;
+        foreach (var (key, skuId) in lines)
+        {
+            var uniqueWithLine = skus.Count + (skus.Contains(skuId) ? 0 : 1);
+            if (ClusterToRouteRules.ShouldStartNewPickList(previous, key, uniqueWithLine, maxUniqueSkus, isClusterToRoute))
+            {
+                count++;
+                skus.Clear();
+            }
+
+            skus.Add(skuId);
+            previous = key;
+        }
+
+        return count;
+    }
 
     private static PickListSplitKey Key(
         long? drop = 501,
