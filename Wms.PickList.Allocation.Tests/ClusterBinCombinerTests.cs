@@ -244,12 +244,248 @@ public class ClusterBinCombinerTests
         Assert.All(chunks[1], l => Assert.Equal(2L, l.OrderId));
     }
 
+    // ---------------- SplitFullAndPartialBins (BC-04 one full bin = 1 picklist, BC-05 partials combined) ----------------
+
+    [Fact]
+    public void Split_Ac06Allocation_S1IsAFullBin_P2IsAPartialLine()
+    {
+        var s1 = Line(order: 1, BinS1, 100m);
+        var p2 = Line(order: 1, BinP2, 20m);
+
+        var (fullBins, partial) = ClusterBinCombiner.SplitFullAndPartialBins(new[] { s1, p2 }, Ac06Stock);
+
+        Assert.Single(fullBins);
+        Assert.Equal(new[] { s1 }, fullBins[0]);
+        Assert.Equal(new[] { p2 }, partial);
+    }
+
+    [Fact]
+    public void Split_EachFullBinIsItsOwnGroup_AndHoldsEveryOrdersLineForThatBin()
+    {
+        var s1a = Line(order: 1, BinS1, 60m);
+        var p2 = Line(order: 2, BinP2, 30m);
+        var s1b = Line(order: 2, BinS1, 40m);
+
+        var (fullBins, partial) = ClusterBinCombiner.SplitFullAndPartialBins(new[] { s1a, p2, s1b }, Ac06Stock);
+
+        Assert.Equal(2, fullBins.Count);
+        Assert.Equal(new[] { s1a, s1b }, fullBins[0]);
+        Assert.Equal(new[] { p2 }, fullBins[1]);
+        Assert.Empty(partial);
+    }
+
+    [Fact]
+    public void Split_Boundary_OneUnitShortOfStock_IsPartial()
+    {
+        var p2 = Line(order: 1, BinP2, 29m);
+
+        var (fullBins, partial) = ClusterBinCombiner.SplitFullAndPartialBins(new[] { p2 }, Ac06Stock);
+
+        Assert.Empty(fullBins);
+        Assert.Equal(new[] { p2 }, partial);
+    }
+
+    [Fact]
+    public void Split_UnknownStock_IsTreatedAsPartial_NeverDropped()
+    {
+        var unknown = Line(order: 1, bin: 999, 5m);
+
+        var (fullBins, partial) = ClusterBinCombiner.SplitFullAndPartialBins(new[] { unknown }, Ac06Stock);
+
+        Assert.Empty(fullBins);
+        Assert.Equal(new[] { unknown }, partial);
+    }
+
+    [Fact]
+    public void Split_EmptyInput_GivesNoFullBinsAndNoPartialLines()
+    {
+        var (fullBins, partial) = ClusterBinCombiner.SplitFullAndPartialBins(Array.Empty<TestLine>(), Ac06Stock);
+
+        Assert.Empty(fullBins);
+        Assert.Empty(partial);
+    }
+
+    // ---------------- AC-20 / AC-21: the Step 5 composition (filter -> split -> chunk) ----------------
+
+    [Fact]
+    public void AC20_FullBinOnly_GivesOnePickListGroupForS1_AndNoneForP2()
+    {
+        var s1 = Line(order: 1, BinS1, 100m);
+        var p2 = Line(order: 1, BinP2, 20m);
+
+        var groups = PickListGroups(new[] { s1, p2 }, BinAllocationModeEnum.FullBinOnly, clusterCapacity: 20);
+
+        Assert.Single(groups);
+        Assert.Equal(new[] { s1 }, groups[0]);
+        Assert.DoesNotContain(groups, g => g.Contains(p2));
+    }
+
+    [Fact]
+    public void AC21_AllBin_GivesOnePickListGroupForS1_AndP2InASeparatePartialBinGroup()
+    {
+        var s1 = Line(order: 1, BinS1, 100m);
+        var p2 = Line(order: 1, BinP2, 20m);
+
+        var groups = PickListGroups(new[] { s1, p2 }, BinAllocationModeEnum.AllBin, clusterCapacity: 20);
+
+        Assert.Equal(2, groups.Count);
+        Assert.Equal(new[] { s1 }, groups[0]);
+        Assert.Equal(new[] { p2 }, groups[1]);
+    }
+
+    [Fact]
+    public void AllBin_PartialBinsOfSeveralOrdersAndBins_AreCombinedIntoOneGroup()
+    {
+        var p2a = Line(order: 1, BinP2, 10m);
+        var p2b = Line(order: 2, BinP2, 5m);
+        var s1 = Line(order: 3, BinS1, 50m);
+
+        var groups = PickListGroups(new[] { p2a, p2b, s1 }, BinAllocationModeEnum.AllBin, clusterCapacity: 20);
+
+        Assert.Single(groups);
+        Assert.Equal(new[] { p2a, p2b, s1 }, groups[0]);
+    }
+
+    [Fact]
+    public void FullBin_SharedByMoreOrdersThanCapacity_IsSplitIntoCapacitySizedPickLists()
+    {
+        var a = Line(order: 1, BinS1, 40m);
+        var b = Line(order: 2, BinS1, 30m);
+        var c = Line(order: 3, BinS1, 30m);
+
+        var groups = PickListGroups(new[] { a, b, c }, BinAllocationModeEnum.FullBinOnly, clusterCapacity: 2);
+
+        Assert.Equal(2, groups.Count);
+        Assert.Equal(new[] { a, b }, groups[0]);
+        Assert.Equal(new[] { c }, groups[1]);
+    }
+
+    [Fact]
+    public void FullBinOnly_NothingFull_GivesNoPickListGroups()
+    {
+        var groups = PickListGroups(new[] { Line(order: 1, BinP2, 20m) }, BinAllocationModeEnum.FullBinOnly, clusterCapacity: 20);
+
+        Assert.Empty(groups);
+    }
+
+    // ---------------- ResolveDropLocation / ResolvePriority (BC-08) ----------------
+
+    [Fact]
+    public void ResolveDropLocation_TakesTheFirstClusterBinStep3Chose()
+    {
+        var chunk = new[] { Line(order: 1, BinS1, 1m, drop: null), Line(order: 2, BinS1, 1m, drop: 501), Line(order: 3, BinS1, 1m, drop: 502) };
+
+        Assert.Equal((long?)501, ClusterBinCombiner.ResolveDropLocation(chunk));
+    }
+
+    [Fact]
+    public void BC08_ResolveDropLocation_NoClusterLocationFree_IsNull()
+    {
+        var chunk = new[] { Line(order: 1, BinS1, 1m, drop: null), Line(order: 2, BinP2, 1m, drop: null) };
+
+        Assert.Null(ClusterBinCombiner.ResolveDropLocation(chunk));
+    }
+
+    [Fact]
+    public void ResolvePriority_TakesTheMostUrgentLowestPriority()
+    {
+        var chunk = new[] { Line(order: 1, BinS1, 1m, priority: 5), Line(order: 2, BinS1, 1m, priority: 2), Line(order: 3, BinS1, 1m, priority: 4) };
+
+        Assert.Equal(2, ClusterBinCombiner.ResolvePriority(chunk));
+    }
+
+    // ---------------- OrdersToMarkPicklistCreated (IsPicklistCreated only outside OrdersWithExcludedLines) ----------------
+
+    [Fact]
+    public void MarkCreated_OrderFullyOnPickLists_AndNotExcluded_IsMarked()
+    {
+        var excluded = new HashSet<long>();
+
+        var marked = ClusterBinCombiner.OrdersToMarkPicklistCreated(
+            new[] { Order(1, 10, 11) }, new HashSet<long> { 10, 11 }, excluded);
+
+        Assert.Equal(new[] { 1L }, marked);
+        Assert.Empty(excluded);
+    }
+
+    [Fact]
+    public void MarkCreated_OrderAlreadyInOrdersWithExcludedLines_IsNeverMarked_EvenWhenFullyOnPickLists()
+    {
+        var excluded = new HashSet<long> { 1 };
+
+        var marked = ClusterBinCombiner.OrdersToMarkPicklistCreated(
+            new[] { Order(1, 10) }, new HashSet<long> { 10 }, excluded);
+
+        Assert.Empty(marked);
+    }
+
+    [Fact]
+    public void MarkCreated_OrderPartlyOnPickLists_IsAddedToExcluded_AndNotMarked()
+    {
+        var excluded = new HashSet<long>();
+
+        var marked = ClusterBinCombiner.OrdersToMarkPicklistCreated(
+            new[] { Order(1, 10, 11) }, new HashSet<long> { 10 }, excluded);
+
+        Assert.Empty(marked);
+        Assert.Equal(new[] { 1L }, excluded);
+    }
+
+    [Fact]
+    public void MarkCreated_OrderWithNothingOnPickLists_IsSkipped_AndNotAddedToExcluded()
+    {
+        var excluded = new HashSet<long>();
+
+        var marked = ClusterBinCombiner.OrdersToMarkPicklistCreated(
+            new[] { Order(1, 10) }, new HashSet<long> { 99 }, excluded);
+
+        Assert.Empty(marked);
+        Assert.Empty(excluded);
+    }
+
+    [Fact]
+    public void MarkCreated_MixedOrders_MarksOnlyTheFullyCoveredNonExcludedOnes()
+    {
+        var excluded = new HashSet<long> { 4 };
+
+        var marked = ClusterBinCombiner.OrdersToMarkPicklistCreated(
+            new[] { Order(1, 10), Order(2, 20, 21), Order(3, 30), Order(4, 40) },
+            new HashSet<long> { 10, 20, 40 },
+            excluded);
+
+        Assert.Equal(new[] { 1L }, marked);
+        Assert.Equal(new[] { 2L, 4L }, excluded.Order());
+    }
+
     // ---------------- helpers ----------------
 
-    private static TestLine Line(long order, long bin, decimal qty, long sku = Sku, decimal? sequence = null) =>
-        new(order, bin, sku, qty, sequence);
+    /// <summary>
+    /// Mirrors Step5BreakIntoPickLists.ExecuteCombinedAsync: filter by mode, split full / partial bins, then chunk
+    /// each full bin and the bin-sorted partial lines by order capacity. One group = one pick list before Step 5's
+    /// zone / weight split of partial groups.
+    /// </summary>
+    private static List<IReadOnlyList<TestLine>> PickListGroups(
+        IReadOnlyList<TestLine> lines, BinAllocationModeEnum mode, int clusterCapacity)
+    {
+        var kept = ClusterBinCombiner.FilterFullBins(lines, mode, Ac06Stock);
+        var (fullBins, partial) = ClusterBinCombiner.SplitFullAndPartialBins(kept, Ac06Stock);
 
-    private sealed class TestLine(long orderId, long binId, long skuId, decimal allocatedQty, decimal? binSequence)
+        var groups = new List<IReadOnlyList<TestLine>>();
+        foreach (var fullBin in fullBins)
+            groups.AddRange(ClusterBinCombiner.ChunkByOrderCapacity(fullBin, clusterCapacity));
+        groups.AddRange(ClusterBinCombiner.ChunkByOrderCapacity(ClusterBinCombiner.SortByBin(partial), clusterCapacity));
+        return groups;
+    }
+
+    private static (long OrderId, IReadOnlyCollection<long> OrderItemIds) Order(long orderId, params long[] itemIds) =>
+        (orderId, itemIds);
+
+    private static TestLine Line(
+        long order, long bin, decimal qty, long sku = Sku, decimal? sequence = null, long? drop = null, int priority = 4) =>
+        new(order, bin, sku, qty, sequence, drop, priority);
+
+    private sealed class TestLine(
+        long orderId, long binId, long skuId, decimal allocatedQty, decimal? binSequence, long? dropLocationId, int priority)
         : IClusterBinLine
     {
         public long OrderId { get; } = orderId;
@@ -257,5 +493,7 @@ public class ClusterBinCombinerTests
         public long SkuId { get; } = skuId;
         public decimal AllocatedQty { get; } = allocatedQty;
         public decimal? BinSequence { get; } = binSequence;
+        public long? DropLocationId { get; } = dropLocationId;
+        public int Priority { get; } = priority;
     }
 }

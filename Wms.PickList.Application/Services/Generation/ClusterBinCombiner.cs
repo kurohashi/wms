@@ -17,6 +17,11 @@ internal interface IClusterBinLine
     decimal AllocatedQty { get; }
 
     decimal? BinSequence { get; }
+
+    /// <summary>Drop location Step 3 chose for the line (a cluster bin), or null when none was free.</summary>
+    long? DropLocationId { get; }
+
+    int Priority { get; }
 }
 
 /// <summary>
@@ -48,6 +53,29 @@ internal static class ClusterBinCombiner
             .ToHashSet();
 
         return lines.Where(l => fullPairs.Contains((l.BinId, l.SkuId))).ToList();
+    }
+
+    /// <summary>
+    /// BC-04 / BC-05. Splits lines into full bins (one list per (BinId, SkuId) the lines empty, by the same rule as
+    /// <see cref="FilterFullBins{T}"/>) and the remaining partial-bin lines. Each full bin becomes its own pick list;
+    /// partial-bin lines are combined. Input order is preserved inside every output list.
+    /// </summary>
+    public static (IReadOnlyList<IReadOnlyList<T>> FullBins, IReadOnlyList<T> PartialLines) SplitFullAndPartialBins<T>(
+        IReadOnlyList<T> lines,
+        IReadOnlyDictionary<(long BinId, long SkuId), decimal> stockOnHand)
+        where T : class, IClusterBinLine
+    {
+        var fullLines = FilterFullBins(lines, BinAllocationModeEnum.FullBinOnly, stockOnHand);
+        var full = new HashSet<T>(fullLines, ReferenceEqualityComparer.Instance);
+
+        IReadOnlyList<IReadOnlyList<T>> fullBins = fullLines
+            .GroupBy(l => (l.BinId, l.SkuId))
+            .Select(g => (IReadOnlyList<T>)g.ToList())
+            .ToList();
+
+        IReadOnlyList<T> partialLines = lines.Where(l => !full.Contains(l)).ToList();
+
+        return (fullBins, partialLines);
     }
 
     /// <summary>
@@ -99,5 +127,49 @@ internal static class ClusterBinCombiner
             .OrderBy(g => g.Key)
             .Select(g => (IReadOnlyList<T>)g.ToList())
             .ToList();
+    }
+
+    /// <summary>
+    /// The one drop location a combined pick list gets: the first cluster bin Step 3 chose among its lines.
+    /// Null when no line has one (BC-08: no cluster location free, so no drop location).
+    /// </summary>
+    public static long? ResolveDropLocation<T>(IReadOnlyList<T> chunk)
+        where T : class, IClusterBinLine =>
+        chunk.Select(l => l.DropLocationId).FirstOrDefault(d => d.HasValue);
+
+    /// <summary>
+    /// The priority a combined pick list gets: the most urgent (lowest) priority among its lines' orders.
+    /// </summary>
+    public static int ResolvePriority<T>(IReadOnlyList<T> chunk)
+        where T : class, IClusterBinLine =>
+        chunk.Min(l => l.Priority);
+
+    /// <summary>
+    /// Which orders may be marked IsPicklistCreated after a combined run. An order with nothing on a pick list is
+    /// skipped. An order with only some items on a pick list is only partly covered: it is added to
+    /// <paramref name="ordersWithExcludedLines"/>. Orders in <paramref name="ordersWithExcludedLines"/> are never
+    /// returned, so a later run can pick up the rest of them.
+    /// </summary>
+    public static List<long> OrdersToMarkPicklistCreated(
+        IEnumerable<(long OrderId, IReadOnlyCollection<long> OrderItemIds)> orders,
+        IReadOnlySet<long> orderItemIdsOnPickLists,
+        ISet<long> ordersWithExcludedLines)
+    {
+        var result = new List<long>();
+        foreach (var (orderId, itemIds) in orders)
+        {
+            if (!itemIds.Any(orderItemIdsOnPickLists.Contains))
+                continue;
+
+            if (!itemIds.All(orderItemIdsOnPickLists.Contains))
+                ordersWithExcludedLines.Add(orderId);
+
+            if (ordersWithExcludedLines.Contains(orderId))
+                continue;
+
+            result.Add(orderId);
+        }
+
+        return result;
     }
 }

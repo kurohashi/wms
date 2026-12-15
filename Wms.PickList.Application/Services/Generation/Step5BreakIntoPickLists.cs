@@ -76,9 +76,10 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
 
     /// <summary>
     /// DEMO-4 Bin to Cluster: combine the lines of every order in the run into shared PickingToCluster pick lists.
-    /// Only Bulk = 1 items (BC-03). Full Bin Only drops bin+SKU groups the run does not empty (BC-02). Lines are
-    /// sorted by bin, chunked by cluster capacity (max distinct orders per pick list), then split by skill (zone)
-    /// and skill weight capacity through the existing <see cref="BuildPickListDrafts"/> (BC-05).
+    /// Only Bulk = 1 items (BC-03). Full Bin Only drops bin+SKU groups the run does not empty (BC-02).
+    /// Each full bin becomes its own pick list (BC-04). Partial-bin lines are combined, sorted by bin, and then split
+    /// by skill (zone) and skill weight capacity through the existing <see cref="BuildPickListDrafts"/> (BC-05).
+    /// Both are chunked to at most context.ClusterCapacity distinct orders per pick list (CF-02).
     /// One PickListItem is still created per order item, so every allocation stays traceable to its order.
     /// </summary>
     private async Task ExecuteCombinedAsync(PickListGenerationContext context, CancellationToken ct)
@@ -91,9 +92,9 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
         var allLines = context.AllocationLines.Select(l => new CombinedLine(l)).ToList();
         var bulkLines = allLines.Where(l => bulkOrderItemIds.Contains(l.Draft.OrderItem.Id)).ToList();
 
-        var stockOnHand = context.BinAllocationMode == BinAllocationModeEnum.FullBinOnly
-            ? await LoadStockOnHandAsync(context.WarehouseId, bulkLines.Select(l => l.Draft).ToList(), ct)
-            : new Dictionary<(long BinId, long SkuId), decimal>();
+        // Stock on hand is needed in both modes: Full Bin Only filters on it, and both modes use it to tell a
+        // full bin (own pick list) from a partial one (combined).
+        var stockOnHand = await LoadStockOnHandAsync(context.WarehouseId, bulkLines.Select(l => l.Draft).ToList(), ct);
 
         var keptLines = ClusterBinCombiner.FilterFullBins(bulkLines, context.BinAllocationMode, stockOnHand);
 
@@ -113,24 +114,28 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
             .Where(a => allocationIds.Contains(a.Id))
             .ToDictionaryAsync(a => a.Id, ct);
 
-        var chunks = ClusterBinCombiner.ChunkByOrderCapacity(
-            ClusterBinCombiner.SortByBin(keptLines),
+        var (fullBins, partialLines) = ClusterBinCombiner.SplitFullAndPartialBins(keptLines, stockOnHand);
+
+        // BC-04: one full bin = one pick list (per capacity chunk). No weight split: the bin is taken whole.
+        foreach (var fullBin in fullBins)
+        {
+            foreach (var chunk in ClusterBinCombiner.ChunkByOrderCapacity(fullBin, context.ClusterCapacity))
+            {
+                var draft = NewCombinedDraft(chunk);
+                draft.Lines.AddRange(CombinedLines(chunk));
+                await PersistClusterPickListAsync(context, draft, allocationsById, ct);
+            }
+        }
+
+        // BC-05: partial bins are combined, then split by zone (skill) and picker weight capacity.
+        var partialChunks = ClusterBinCombiner.ChunkByOrderCapacity(
+            ClusterBinCombiner.SortByBin(partialLines),
             context.ClusterCapacity);
 
-        foreach (var chunk in chunks)
+        foreach (var chunk in partialChunks)
         {
-            // One combined pick list per chunk: one cluster drop location (the first cluster bin Step 3 chose for
-            // the chunk, null when none was free - BC-08) and the most urgent priority of its orders.
-            var dropLocationId = chunk.Select(l => l.Draft.DropLocationId).FirstOrDefault(d => d.HasValue);
-            var priority = chunk.Min(l => l.Draft.Priority);
-            var combinedLines = chunk.Select(l => WithCombinedKey(l.Draft, dropLocationId, priority)).ToList();
-
-            foreach (var draft in BuildPickListDrafts(combinedLines, context.MaxUniqueSkus))
-            {
-                var pickList = await PersistPickListAsync(context, draft, allocationsById, ct);
-                if (pickList is not null)
-                    pickList.PickListType = PickListTypeEnum.PickingToCluster;
-            }
+            foreach (var draft in BuildPickListDrafts(CombinedLines(chunk), context.MaxUniqueSkus))
+                await PersistClusterPickListAsync(context, draft, allocationsById, ct);
         }
 
         if (context.ShortPickOrderItems is not null || context.PickLists.Count == 0)
@@ -143,23 +148,65 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
             .Select(id => id!.Value)
             .ToHashSet();
 
+        // An order with items left out of this run (not allocated, not bulk, or a partial bin under Full Bin Only)
+        // is only partly covered: OrdersToMarkPicklistCreated adds it to OrdersWithExcludedLines and leaves it open,
+        // so a later run can pick up the rest.
+        var ordersToMark = ClusterBinCombiner.OrdersToMarkPicklistCreated(
+            context.Orders.Select(o => (o.Id, (IReadOnlyCollection<long>)o.WmsOrderItems.Select(i => i.Id).ToList())),
+            allocatedOrderItemIds,
+            context.OrdersWithExcludedLines).ToHashSet();
+
         foreach (var order in context.Orders)
         {
-            if (!order.WmsOrderItems.Any(i => allocatedOrderItemIds.Contains(i.Id)))
-                continue;
-
-            // An order with items left out of this run (not allocated, not bulk, or a partial bin under
-            // Full Bin Only) is only partly covered: leave it open so a later run can pick up the rest.
-            if (!order.WmsOrderItems.All(i => allocatedOrderItemIds.Contains(i.Id)))
-                context.OrdersWithExcludedLines.Add(order.Id);
-
-            if (context.OrdersWithExcludedLines.Contains(order.Id))
+            if (!ordersToMark.Contains(order.Id) || context.OrdersWithExcludedLines.Contains(order.Id))
                 continue;
 
             order.IsPicklistCreated = true;
             order.UpdatedAt = context.Now;
             context.Counters.OrdersMarkedGenerated++;
         }
+    }
+
+    /// <summary>
+    /// A combined pick list draft for one chunk: one cluster drop location (null when none was free, BC-08) and the
+    /// most urgent priority of its orders. Storage type, skill and cluster flag come from the chunk's first line.
+    /// </summary>
+    private static PickListDraft NewCombinedDraft(IReadOnlyList<CombinedLine> chunk)
+    {
+        var first = chunk[0].Draft;
+        return new PickListDraft
+        {
+            DropLocationId = ClusterBinCombiner.ResolveDropLocation(chunk),
+            StorageTypeId = first.StorageTypeId,
+            Priority = ClusterBinCombiner.ResolvePriority(chunk),
+            SkillId = first.SkillId,
+            IsFromClusterBin = first.IsFromClusterBin
+        };
+    }
+
+    /// <summary>
+    /// The chunk's lines re-keyed to the chunk's single drop location and priority, so the existing splitter keeps
+    /// different orders together instead of splitting on their per-order drop location / priority.
+    /// </summary>
+    private static List<PickListAllocationLineDraft> CombinedLines(IReadOnlyList<CombinedLine> chunk)
+    {
+        var dropLocationId = ClusterBinCombiner.ResolveDropLocation(chunk);
+        var priority = ClusterBinCombiner.ResolvePriority(chunk);
+        return chunk.Select(l => WithCombinedKey(l.Draft, dropLocationId, priority)).ToList();
+    }
+
+    /// <summary>
+    /// Persists a combined draft. Every pick list the combined branch creates is a PickingToCluster pick list.
+    /// </summary>
+    private async Task PersistClusterPickListAsync(
+        PickListGenerationContext context,
+        PickListDraft draft,
+        IReadOnlyDictionary<long, InventoryAllocation> allocationsById,
+        CancellationToken ct)
+    {
+        var pickList = await PersistPickListAsync(context, draft, allocationsById, ct);
+        if (pickList is not null)
+            pickList.PickListType = PickListTypeEnum.PickingToCluster;
     }
 
     /// <summary>
@@ -200,6 +247,10 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
         public decimal AllocatedQty => Draft.AllocatedQty;
 
         public decimal? BinSequence => Draft.BinSequence;
+
+        public long? DropLocationId => Draft.DropLocationId;
+
+        public int Priority => Draft.Priority;
     }
 
     private static PickListAllocationLineDraft WithCombinedKey(
