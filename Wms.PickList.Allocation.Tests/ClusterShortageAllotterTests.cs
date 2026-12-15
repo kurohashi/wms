@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using Wms.PickList.Application.Services.Generation;
 using Xunit;
 
 namespace Wms.PickList.Allocation.Tests;
@@ -72,6 +73,191 @@ public class ClusterShortageAllotterTests
         var ex = CaptureInvocationException(() => InvokeAllot(10, demands));
         Assert.IsAssignableFrom<ArgumentOutOfRangeException>(ex);
     }
+
+    // ------------------------------------------- typed: AC-25 shortfalls, tie-breaks, boundaries
+
+    private const long Sku = 7;
+    private static readonly DateTime Day = new(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc);
+
+    [Fact]
+    public void AC25_200Required80Available_ReportsShortfallForEveryUnmetDemand()
+    {
+        // Required 50 + 60 + 40 + 50 = 200, available 80.
+        var result = ClusterShortageAllotter.Allot(80m, new[]
+        {
+            NewDemand(order: 1, priority: 4, Day.AddHours(1), 50m),
+            NewDemand(order: 2, priority: 2, Day.AddHours(3), 60m),
+            NewDemand(order: 3, priority: 4, Day, 40m),
+            NewDemand(order: 4, priority: 5, Day, 50m)
+        });
+
+        // Priority 2 first (60), then priority 4 earliest created (order 3 gets the last 20), the rest get nothing.
+        Assert.Equal(new long[] { 2, 3, 1, 4 }, result.Allotments.Select(a => a.OrderId));
+        Assert.Equal(new[] { 60m, 20m, 0m, 0m }, result.Allotments.Select(a => a.AllottedQuantity));
+        Assert.Equal(new long[] { 3, 1, 4 }, result.Shortfalls.Select(s => s.OrderId));
+        Assert.Equal(new[] { 20m, 50m, 50m }, result.Shortfalls.Select(s => s.ShortQuantity));
+        Assert.Equal(120m, result.Shortfalls.Sum(s => s.ShortQuantity));
+    }
+
+    [Fact]
+    public void Allot_SamePriorityAndOrderDate_TieBrokenByOrderIdThenOrderItemId()
+    {
+        var ordered = ClusterShortageAllotter.OrderForAllotment(new[]
+        {
+            NewDemand(order: 9, priority: 1, Day, 1m, item: 1),
+            NewDemand(order: 3, priority: 1, Day, 1m, item: 8),
+            NewDemand(order: 3, priority: 1, Day, 1m, item: 2)
+        });
+
+        Assert.Equal(new[] { (3L, 2L), (3L, 8L), (9L, 1L) }, ordered.Select(d => (d.OrderId, d.OrderItemId)));
+    }
+
+    [Fact]
+    public void Allot_InputOrderDoesNotChangeTheResult()
+    {
+        var demands = new[]
+        {
+            NewDemand(order: 1, priority: 4, Day, 30m),
+            NewDemand(order: 2, priority: 1, Day, 30m),
+            NewDemand(order: 3, priority: 2, Day, 30m)
+        };
+
+        var forward = ClusterShortageAllotter.Allot(45m, demands);
+        var reversed = ClusterShortageAllotter.Allot(45m, Enumerable.Reverse(demands));
+
+        Assert.Equal(forward.Allotments, reversed.Allotments);
+        Assert.Equal(forward.Shortfalls, reversed.Shortfalls);
+    }
+
+    [Fact]
+    public void Allot_ResultEnumeratesItsAllotmentsInAllotmentOrder()
+    {
+        var result = ClusterShortageAllotter.Allot(5m, new[]
+        {
+            NewDemand(order: 1, priority: 2, Day, 5m),
+            NewDemand(order: 2, priority: 1, Day, 5m)
+        });
+
+        Assert.Equal(result.Allotments, result.ToList());
+        Assert.Equal(2L, result.First().OrderId);
+    }
+
+    [Fact]
+    public void Allot_ZeroAvailable_EveryDemandIsShortInFull()
+    {
+        var result = ClusterShortageAllotter.Allot(0m, new[]
+        {
+            NewDemand(order: 1, priority: 1, Day, 5m),
+            NewDemand(order: 2, priority: 2, Day, 7m)
+        });
+
+        Assert.All(result.Allotments, a => Assert.Equal(0m, a.AllottedQuantity));
+        Assert.Equal(new[] { 5m, 7m }, result.Shortfalls.Select(s => s.ShortQuantity));
+    }
+
+    [Fact]
+    public void Allot_AvailableExactlyEqualsDemand_NoShortfall()
+    {
+        var result = ClusterShortageAllotter.Allot(12m, new[]
+        {
+            NewDemand(order: 1, priority: 1, Day, 5m),
+            NewDemand(order: 2, priority: 2, Day, 7m)
+        });
+
+        Assert.Equal(new[] { 5m, 7m }, result.Allotments.Select(a => a.AllottedQuantity));
+        Assert.Empty(result.Shortfalls);
+    }
+
+    [Fact]
+    public void Allot_NoDemands_ReturnsEmptyResult()
+    {
+        var result = ClusterShortageAllotter.Allot(100m, Array.Empty<RouteOrderDemand>());
+
+        Assert.Empty(result.Allotments);
+        Assert.Empty(result.Shortfalls);
+    }
+
+    [Fact]
+    public void Allot_ZeroQuantityDemand_IsAllottedZeroAndNotShort()
+    {
+        var result = ClusterShortageAllotter.Allot(0m, new[] { NewDemand(order: 1, priority: 1, Day, 0m) });
+
+        Assert.Equal(0m, Assert.Single(result.Allotments).AllottedQuantity);
+        Assert.Empty(result.Shortfalls);
+    }
+
+    [Fact]
+    public void Allot_DemandsForDifferentSkus_ThrowsArgumentException()
+    {
+        var demands = new[]
+        {
+            NewDemand(order: 1, priority: 1, Day, 1m),
+            new RouteOrderDemand(2, 20, Sku + 1, 1, Day, 1m)
+        };
+
+        Assert.Throws<ArgumentException>(() => ClusterShortageAllotter.Allot(10m, demands));
+    }
+
+    [Fact]
+    public void Allot_NullDemands_ThrowsArgumentNullException()
+    {
+        Assert.Throws<ArgumentNullException>(() => ClusterShortageAllotter.Allot(10m, null!));
+    }
+
+    // ------------------------------------------- typed: Distribute backs allotments with real stock rows
+
+    [Fact]
+    public void Distribute_SplitsAllotmentsAcrossPoolSegmentsInOrder()
+    {
+        var pool = new List<(string Segment, decimal Quantity)> { ("row-A", 50m), ("row-B", 30m) };
+        var allotments = new[]
+        {
+            new ClusterAllotment(2, 20, Sku, 60m),
+            new ClusterAllotment(3, 30, Sku, 20m)
+        };
+
+        var parts = ClusterShortageAllotter.Distribute(pool, allotments);
+
+        Assert.Equal(
+            new[] { (2L, "row-A", 50m), (2L, "row-B", 10m), (3L, "row-B", 20m) },
+            parts.Select(p => (p.Allotment.OrderId, p.Segment, p.Quantity)));
+    }
+
+    [Fact]
+    public void Distribute_SkipsZeroAllotmentsAndEmptySegments()
+    {
+        var pool = new List<(string Segment, decimal Quantity)> { ("empty", 0m), ("row-B", 5m) };
+        var allotments = new[]
+        {
+            new ClusterAllotment(1, 10, Sku, 0m),
+            new ClusterAllotment(2, 20, Sku, 5m)
+        };
+
+        var part = Assert.Single(ClusterShortageAllotter.Distribute(pool, allotments));
+
+        Assert.Equal((2L, "row-B", 5m), (part.Allotment.OrderId, part.Segment, part.Quantity));
+    }
+
+    [Fact]
+    public void Distribute_AllotmentsLargerThanPool_ThrowsArgumentException()
+    {
+        var pool = new List<(string Segment, decimal Quantity)> { ("row-A", 5m) };
+
+        Assert.Throws<ArgumentException>(
+            () => ClusterShortageAllotter.Distribute(pool, new[] { new ClusterAllotment(1, 10, Sku, 6m) }));
+    }
+
+    [Fact]
+    public void Distribute_NegativeSegment_ThrowsArgumentOutOfRange()
+    {
+        var pool = new List<(string Segment, decimal Quantity)> { ("row-A", -1m) };
+
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => ClusterShortageAllotter.Distribute(pool, Array.Empty<ClusterAllotment>()));
+    }
+
+    private static RouteOrderDemand NewDemand(long order, int priority, DateTime createdAt, decimal qty, long? item = null) =>
+        new(order, item ?? order * 10, Sku, priority, createdAt, qty);
 
     // ---------------------------------------------------------------- helpers
 

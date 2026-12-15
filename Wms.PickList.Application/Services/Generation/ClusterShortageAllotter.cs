@@ -1,3 +1,5 @@
+using System.Collections;
+
 namespace Wms.PickList.Application.Services.Generation;
 
 /// <summary>
@@ -18,10 +20,18 @@ public sealed record ClusterAllotment(long OrderId, long OrderItemId, long SkuId
 /// <summary>DEMO-5: the quantity one order item could not receive because the cluster bin ran out.</summary>
 public sealed record ClusterShortfall(long OrderId, long OrderItemId, long SkuId, decimal ShortQuantity);
 
-/// <summary>DEMO-5: the result of <see cref="ClusterShortageAllotter.Allot"/>.</summary>
+/// <summary>
+/// DEMO-5: the result of <see cref="ClusterShortageAllotter.Allot"/>. Enumerating it yields
+/// <see cref="Allotments"/> (one per demand, in allotment order), so it can be read as a plain list of allotments.
+/// </summary>
 public sealed record ClusterAllotmentResult(
     IReadOnlyList<ClusterAllotment> Allotments,
-    IReadOnlyList<ClusterShortfall> Shortfalls);
+    IReadOnlyList<ClusterShortfall> Shortfalls) : IEnumerable<ClusterAllotment>
+{
+    public IEnumerator<ClusterAllotment> GetEnumerator() => Allotments.GetEnumerator();
+
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+}
 
 /// <summary>
 /// DEMO-5 Cluster to Route (CR-05 / AC-25): when the stock in a cluster bin is less than the total quantity its
