@@ -43,6 +43,18 @@ public class Step5SplitRuleTests
     }
 
     [Fact]
+    public void SwitchOff_PriorityChange_StartsNewPickList()
+    {
+        Assert.True(ClusterToRouteRules.ShouldStartNewPickList(Key(priority: 1), Key(priority: 4), isClusterToRoute: false));
+    }
+
+    [Fact]
+    public void SwitchOn_OnlyPriorityDiffers_KeepsTheCurrentPickList()
+    {
+        Assert.False(ClusterToRouteRules.ShouldStartNewPickList(Key(priority: 1), Key(priority: 5), isClusterToRoute: true));
+    }
+
+    [Fact]
     public void SwitchOn_ClusterBinChanges_StartsNewPickList()
     {
         Assert.True(ClusterToRouteRules.ShouldStartNewPickList(
@@ -125,6 +137,12 @@ public class Step5SplitRuleTests
         });
 
         Assert.Equal(new[] { new DropOffPoint(502, 25m), new DropOffPoint(501, 5m) }, points);
+    }
+
+    [Fact]
+    public void SummarizeDropOffPoints_NoLines_IsEmpty()
+    {
+        Assert.Empty(ClusterToRouteRules.SummarizeDropOffPoints(Array.Empty<(long? DropLocationId, decimal Quantity)>()));
     }
 
     // ------------------------------------------- CR-02 / AC-23: orders without a route are nudged, never block

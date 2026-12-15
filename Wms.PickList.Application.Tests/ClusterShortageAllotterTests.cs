@@ -190,6 +190,59 @@ public class ClusterShortageAllotterTests
         Assert.True(allotments.FindIndex(a => a.OrderId == 1000) < allotments.FindIndex(a => a.OrderId == 1001));
     }
 
+    [Fact]
+    public void Allot_InputOrderDoesNotChangeTheResult()
+    {
+        var demands = new[]
+        {
+            Demand(order: 1, priority: 4, Day, 30m),
+            Demand(order: 2, priority: 1, Day, 30m),
+            Demand(order: 3, priority: 2, Day, 30m)
+        };
+
+        var forward = ClusterShortageAllotter.Allot(45m, demands);
+        var reversed = ClusterShortageAllotter.Allot(45m, Enumerable.Reverse(demands));
+
+        Assert.Equal(forward.Allotments, reversed.Allotments);
+        Assert.Equal(forward.Shortfalls, reversed.Shortfalls);
+    }
+
+    [Fact]
+    public void Allot_AvailableExactlyEqualsDemand_NoShortfall()
+    {
+        var result = ClusterShortageAllotter.Allot(12m, new[]
+        {
+            Demand(order: 1, priority: 1, Day, 5m),
+            Demand(order: 2, priority: 2, Day, 7m)
+        });
+
+        Assert.Equal(5m, AllottedTo(result, order: 1));
+        Assert.Equal(7m, AllottedTo(result, order: 2));
+        Assert.Empty(result.Shortfalls);
+    }
+
+    [Fact]
+    public void Allot_NoDemands_ReturnsEmptyResult()
+    {
+        var result = ClusterShortageAllotter.Allot(100m, Array.Empty<RouteOrderDemand>());
+
+        Assert.Empty(result.Allotments);
+        Assert.Empty(result.Shortfalls);
+    }
+
+    [Fact]
+    public void Allot_ResultEnumeratesItsAllotmentsInAllotmentOrder()
+    {
+        var result = ClusterShortageAllotter.Allot(5m, new[]
+        {
+            Demand(order: 1, priority: 2, Day, 5m),
+            Demand(order: 2, priority: 1, Day, 5m)
+        });
+
+        Assert.Equal(result.Allotments, result.ToList());
+        Assert.Equal(2L, result.First().OrderId);
+    }
+
     // ------------------------------------------- Allot + Distribute, as Step 5 wires them together
 
     [Fact]
@@ -218,6 +271,30 @@ public class ClusterShortageAllotterTests
 
         Assert.Throws<ArgumentException>(
             () => ClusterShortageAllotter.Distribute(pool, new[] { new ClusterAllotment(1, 10, Sku, 6m) }));
+    }
+
+    [Fact]
+    public void Distribute_SkipsZeroAllotmentsAndEmptySegments()
+    {
+        var pool = new List<(string Segment, decimal Quantity)> { ("empty", 0m), ("row-B", 5m) };
+        var allotments = new[]
+        {
+            new ClusterAllotment(1, 10, Sku, 0m),
+            new ClusterAllotment(2, 20, Sku, 5m)
+        };
+
+        var part = Assert.Single(ClusterShortageAllotter.Distribute(pool, allotments));
+
+        Assert.Equal((2L, "row-B", 5m), (part.Allotment.OrderId, part.Segment, part.Quantity));
+    }
+
+    [Fact]
+    public void Distribute_NegativeSegment_ThrowsArgumentOutOfRange()
+    {
+        var pool = new List<(string Segment, decimal Quantity)> { ("row-A", -1m) };
+
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => ClusterShortageAllotter.Distribute(pool, Array.Empty<ClusterAllotment>()));
     }
 
     // ---------------------------------------------------------------- helpers
