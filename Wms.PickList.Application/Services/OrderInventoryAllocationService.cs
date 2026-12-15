@@ -21,7 +21,14 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
         decimal AvailableQty,
         decimal AvailableQtyForNewOrders);
 
-    public async Task<AllocateOrderInventoryResult> AllocateAsync(long orderId, CancellationToken ct = default)
+    public Task<AllocateOrderInventoryResult> AllocateAsync(long orderId, CancellationToken ct = default) =>
+        AllocateAsync(orderId, allowClusterBins: false, ct);
+
+    /// <param name="orderId">The order to allocate.</param>
+    /// <param name="allowClusterBins">DEMO-5 Cluster to Route: when true, cluster bins (IsClusterBased) may supply
+    /// the stock of a route order. Routable bins are never used. False keeps the behaviour before DEMO-5.</param>
+    /// <param name="ct">Cancellation token.</param>
+    public async Task<AllocateOrderInventoryResult> AllocateAsync(long orderId, bool allowClusterBins, CancellationToken ct = default)
     {
         var order = await dbContext.WmsOrders
             .Include(o => o.WmsOrderItems)
@@ -44,9 +51,21 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
 
         var skuIds = distinctOrderItems.Select(i => i.Sku).Distinct().ToList();
 
+        // DEMO-5: cluster bins only feed orders that are on an active route (same rule as Step3SelectDropZone).
+        if (allowClusterBins)
+        {
+            allowClusterBins = await dbContext.RouteOrders
+                .AnyAsync(
+                    ro => ro.OrderId == orderId
+                          && ro.IsActive == true
+                          && ro.IsDeleted == false
+                          && ro.Status != "COMPLETED",
+                    ct);
+        }
+
         // Get all pickable bin stock for the order's SKUs, ordered by FEFO (earliest expiry first)
         // locationinventorybatches.availablequantity - SUM(BinInventoryReservation.PickedQty)
-        var binStockBySku = await LoadTrackedBinStockBySkuWithReservationsAsync(order.WarehouseId, skuIds, ct);
+        var binStockBySku = await LoadTrackedBinStockBySkuWithReservationsAsync(order.WarehouseId, skuIds, ct, allowClusterBins);
 
         if (binStockBySku.Count == 0)
             return new AllocateOrderInventoryResult(orderId, distinctOrderItems.Count, 0, SkippedAlreadyAllocated: false);
@@ -398,8 +417,10 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
     //                 .ToList());
     // }
 
+    /// <param name="allowClusterBins">DEMO-5: include cluster bins (IsClusterBased). Routable bins stay excluded
+    /// either way.</param>
     private async Task<Dictionary<long, List<BinStockRow>>> LoadTrackedBinStockBySkuWithReservationsAsync(
-        long warehouseId, IReadOnlyCollection<long> skuIds, CancellationToken ct)
+        long warehouseId, IReadOnlyCollection<long> skuIds, CancellationToken ct, bool allowClusterBins = false)
     {
         if (skuIds.Count == 0)
             return [];
@@ -446,7 +467,8 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
                         && (l.Batch.ExpiryDate == null || l.Batch.ExpiryDate >= today)
                         && l.Location != null
                         && l.Location.IsActive == true
-                        && l.Location.IsClusterBased == false
+                        // DEMO-5: cluster bins only when allowClusterBins; routable bins never.
+                        && (allowClusterBins || l.Location.IsClusterBased == false)
                         && l.Location.IsRoutable == false
                         && l.Location.IsDeleted == false)
             .ToListAsync(ct);

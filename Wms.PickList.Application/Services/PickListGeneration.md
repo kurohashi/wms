@@ -115,6 +115,14 @@ Used for: quick auto-generation, route batch, cluster batch, manual single order
 | `FixedPriority` | `null` | When set, Step 2 uses this instead of order-based rules (cluster batch uses `5`) |
 | `UseRouteOnlyDropZone` | `false` | Step 3 treats all orders as route-linked for drop zone selection |
 | `WorkerIndex` | `0` | Round-robin start index for worker assignment |
+| `CombineBinAllocation` | `PickListSettings:EnableClusterToRoute` (`false`) | DEMO-5 Cluster to Route: sets `context.IsClusterToRoute` (ignored when `CombineAcrossOrders` is set) |
+
+**DEMO-5: Cluster to Route** (`IsClusterToRoute`, PRD "Combine Bin Allocation" 5.2):
+
+- Step 3 records orders with no active route in `OrdersWithoutRoute`. They do not block the run (CR-02). They are returned on `PickListGenerationRunResult.OrdersWithoutRoute` and logged as a warning.
+- Step 5 only uses cluster-bin lines of route orders. When a cluster bin holds less of a SKU than the orders need, `ClusterShortageAllotter` allots it by priority, then order creation time, earliest first (CR-05). Unmet quantities go to `ClusterShortfalls`.
+- Step 5 builds one pick list per cluster bin (From) with several route drop-off points (CR-03/CR-04, `ShouldStartNewPickList`). `MaxUniqueSkus` and weight limits still split it. The drop-off points are kept in `ClusterToRouteDropOffPoints`, and every pick list is stamped `PickListTypeEnum.ClusterToRoute`.
+- `AllocateOrderInventoryCommand` passes `allowClusterBins` when the switch is on, so a route order may take cluster-bin stock. Routable bins stay excluded.
 
 ### `GenerateShortPickAsync(order, shortPickItems)` — short-pick regeneration
 
