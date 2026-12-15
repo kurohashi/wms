@@ -1,7 +1,7 @@
 using Wms.PickList.Application.Services.Generation;
 using Xunit;
 
-namespace Wms.PickList.Application.Tests;
+namespace Wms.PickList.Allocation.Tests;
 
 // DEMO-5 / CR-05 / AC-25: unit tests for the pure shortage allotter. When cluster-bin stock is short, it is allotted
 // by order priority (ascending), then order creation time (earliest first), then OrderId and OrderItemId, and each

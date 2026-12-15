@@ -1,7 +1,7 @@
 using Wms.PickList.Application.Services.Generation;
 using Xunit;
 
-namespace Wms.PickList.Application.Tests;
+namespace Wms.PickList.Allocation.Tests;
 
 // DEMO-5 Cluster to Route: the Step 5 split rule (CR-03/CR-04) and the ticket's acceptance criteria (AC-23, AC-24,
 // AC-25) run through the pure rules that Step5BreakIntoPickLists delegates to (ClusterToRouteRules and
