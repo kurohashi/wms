@@ -9,13 +9,17 @@ namespace Wms.PickList.Allocation.Tests;
 //
 // Ids are chosen so the final tie-break (BinId ascending) and BatchId order can never explain a result by accident:
 // the bin a rule should pick has the higher BinId, and the earlier-expiring batch has the higher BatchId.
+//
+// Every fact also checks, through Run, that planning the same candidates in reverse order gives identical lines
+// (same input, same output) and that allocated + unallocated equals the required qty.
 public class CombineBinAllocationPlannerTests
 {
     private static readonly DateOnly Today = new(2026, 12, 14);
 
+    private const long BatchNoExpiry = 1;
+    private const long BatchExpired = 5;
     private const long BatchLate = 10;
     private const long BatchEarly = 20;
-    private const long BatchExpired = 5;
 
     private static readonly DateOnly EarlyExpiry = new(2027, 1, 31);
     private static readonly DateOnly LateExpiry = new(2027, 6, 30);
@@ -179,8 +183,10 @@ public class CombineBinAllocationPlannerTests
     [Fact]
     public void AC12_Fefo_EarlierBatchBinsUsed_NotBetterMatchingLaterBatchBin()
     {
+        // L100 (later expiry) and N100 (no expiry, lowest BatchId, sorts last) each match 100 in one bin.
         var bins = new[]
         {
+            Bin("N100", 100m, picking: true, batch: BatchNoExpiry, noExpiry: true),
             Bin("L100", 100m, picking: false, batch: BatchLate, expiry: LateExpiry),
             Bin("E70", 70m, picking: false, batch: BatchEarly, expiry: EarlyExpiry),
             Bin("E30", 30m, picking: false, batch: BatchEarly, expiry: EarlyExpiry),
@@ -197,10 +203,12 @@ public class CombineBinAllocationPlannerTests
     [Fact]
     public void AC13_ExpiredBatchExcluded_Only60FromUnexpiredBin_40Unallocated()
     {
+        // X100 expired yesterday and has the earliest expiry and lowest BatchId; Z0 is an empty row. Both are dropped.
         var bins = new[]
         {
             Bin("X100", 100m, picking: false, batch: BatchExpired, expiry: Today.AddDays(-1)),
             Bin("U60", 60m, picking: false, batch: BatchLate, expiry: LateExpiry),
+            Bin("Z0", 0m, picking: true, batch: BatchLate, expiry: LateExpiry),
         };
 
         var result = Run(100m, AllocationRuleSet.Bulk1, bins);
@@ -230,10 +238,11 @@ public class CombineBinAllocationPlannerTests
     [Fact]
     public void AC15_Bulk0_BalanceCarriesToNextBatch_P1FromEarly_S1PartialFromLate()
     {
+        // Boundary: the early batch expires today. It is still allocatable (BA-01 drops only BatchExpiry < Today).
         var bins = new[]
         {
             Bin("S1", 100m, picking: false, batch: BatchLate, expiry: LateExpiry),
-            Bin("P1", 40m, picking: true, batch: BatchEarly, expiry: EarlyExpiry),
+            Bin("P1", 40m, picking: true, batch: BatchEarly, expiry: Today),
         };
 
         var result = Run(70m, AllocationRuleSet.Bulk0, bins);
@@ -291,11 +300,13 @@ public class CombineBinAllocationPlannerTests
         "P2" => 202,
         "P7" => 207,
         "P9" => 209,
+        "N100" => 299,
         "L100" => 300,
         "E70" => 301,
         "E30" => 302,
         "X100" => 400,
         "U60" => 401,
+        "Z0" => 402,
         _ => throw new ArgumentOutOfRangeException(nameof(label), label, "Unknown bin label."),
     };
 
@@ -306,23 +317,40 @@ public class CombineBinAllocationPlannerTests
         decimal velocity = 1m,
         long batch = BatchEarly,
         DateOnly? expiry = null,
-        Guid? storageType = null)
+        Guid? storageType = null,
+        bool noExpiry = false)
         => new CandidateBin(
             RowKey: 10_000 + BinId(label),
             BinId: BinId(label),
             BatchId: batch,
-            BatchExpiry: expiry ?? EarlyExpiry,
+            BatchExpiry: noExpiry ? (DateOnly?)null : expiry ?? EarlyExpiry,
             AvailableQty: qty,
             IsPickingBin: picking,
             Velocity: velocity,
             StorageTypeId: storageType);
 
+    /// <summary>
+    /// Plans the candidates as given and again in reverse order. Both runs must give identical lines and unallocated
+    /// qty (determinism, order independence), and allocated + unallocated must equal the required qty.
+    /// </summary>
     private static PlanResult Run(decimal required, AllocationRuleSet ruleSet, IReadOnlyList<CandidateBin> bins)
-        => CombineBinAllocationPlanner.Plan(new PlanRequest(
+    {
+        var result = CombineBinAllocationPlanner.Plan(new PlanRequest(
             RequiredQty: required,
             RuleSet: ruleSet,
             Candidates: bins,
             Today: Today));
+        var reversed = CombineBinAllocationPlanner.Plan(new PlanRequest(
+            RequiredQty: required,
+            RuleSet: ruleSet,
+            Candidates: Enumerable.Reverse(bins).ToList(),
+            Today: Today));
+
+        Assert.Equal(result.Lines, reversed.Lines);
+        Assert.Equal(result.UnallocatedQty, reversed.UnallocatedQty);
+        Assert.Equal(required, result.Lines.Sum(l => l.Qty) + result.UnallocatedQty);
+        return result;
+    }
 
     private static (long BinId, long BatchId, decimal Qty, AllocationAttempt Attempt) Line(
         string label, decimal qty, AllocationAttempt attempt, long batch = BatchEarly)
