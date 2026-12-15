@@ -1,3 +1,5 @@
+using System.Text.Json;
+using Wms.PickList.Application.Common;
 using Wms.PickList.Application.Services.Generation;
 using Xunit;
 
@@ -796,4 +798,63 @@ public class ClusterToRouteRegressionTests
                 Day.AddMinutes(random.Next(0, 100)),
                 random.Next(0, 30)))
             .ToList();
+}
+
+// DEMO-5 wiring: the Cluster to Route switch is PickListSettings.EnableClusterToRoute, bound from the "PickListSettings"
+// section. It is off unless configured, it leaves the existing defaults alone, and the shipped
+// Wms.PickList.Api/appsettings.json keeps it off and holds no connection string or password (those come from user
+// secrets or the environment).
+public class ClusterToRouteSwitchTests
+{
+    private const string ApiAppSettings = "Wms.PickList.Api/appsettings.json";
+
+    private static readonly JsonDocumentOptions JsonOptions = new()
+    {
+        CommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true
+    };
+
+    [Fact]
+    public void Settings_SwitchIsOffUnlessConfigured_AndExistingDefaultsAreUnchanged()
+    {
+        var settings = new PickListSettings();
+
+        Assert.False(settings.EnableClusterToRoute);
+        Assert.Equal(30, settings.MaxUniqueSkus);
+        Assert.Equal(20, settings.ClusterCapacity);
+        Assert.Equal("PickListSettings", PickListSettings.SectionName);
+    }
+
+    [Fact]
+    public void AppSettings_ShipsTheSwitchOffInThePickListSettingsSection()
+    {
+        using var json = JsonDocument.Parse(File.ReadAllText(FindRepoFile(ApiAppSettings)), JsonOptions);
+
+        var section = json.RootElement.GetProperty(PickListSettings.SectionName);
+
+        Assert.Equal(JsonValueKind.False, section.GetProperty(nameof(PickListSettings.EnableClusterToRoute)).ValueKind);
+    }
+
+    [Fact]
+    public void AppSettings_HoldsNoConnectionStringOrPassword()
+    {
+        var text = File.ReadAllText(FindRepoFile(ApiAppSettings));
+        using var json = JsonDocument.Parse(text, JsonOptions);
+
+        Assert.False(json.RootElement.TryGetProperty("ConnectionStrings", out _));
+        Assert.DoesNotContain("password", text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Walks up from the test output folder (bin/<configuration>/<tfm>) to the repository root.
+    private static string FindRepoFile(string relativePath)
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            var candidate = Path.Combine(dir.FullName, relativePath);
+            if (File.Exists(candidate))
+                return candidate;
+        }
+
+        throw new FileNotFoundException($"{relativePath} was not found above {AppContext.BaseDirectory}.", relativePath);
+    }
 }

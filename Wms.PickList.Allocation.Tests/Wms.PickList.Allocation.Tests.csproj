@@ -20,6 +20,8 @@
 		<Compile Include="..\Wms.PickList.Application\Enums\BinAllocationModeEnum.cs" Link="Enums\BinAllocationModeEnum.cs" />
 		<!-- DEMO-5: the pure Cluster to Route allotter. ClusterToRouteRules, PickListSplitKey and DropOffPoint (the rules Step 5 delegates to) are declared in the same file. -->
 		<Compile Include="..\Wms.PickList.Application\Services\Generation\ClusterShortageAllotter.cs" Link="Generation\ClusterShortageAllotter.cs" />
+		<!-- DEMO-5: the Cluster to Route switch (settings only, no dependencies), for ClusterToRouteSwitchTests. -->
+		<Compile Include="..\Wms.PickList.Application\Common\PickListSettings.cs" Link="Common\PickListSettings.cs" />
 	</ItemGroup>
 
 	<ItemGroup>
