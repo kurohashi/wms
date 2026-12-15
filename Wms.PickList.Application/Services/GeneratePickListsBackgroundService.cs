@@ -43,6 +43,7 @@ internal sealed class GeneratePickListsBackgroundService(
             var settings = scope.ServiceProvider.GetRequiredService<IOptions<PickListSettings>>();
             var fcmService = scope.ServiceProvider.GetService<IFcmNotificationService>();
             var taskLogger = scope.ServiceProvider.GetService<ILogger<Work.Application.Tasks.Comand.AddTaskCommand.Handler>>();
+            var generationLogger = scope.ServiceProvider.GetService<ILogger<PickListGenerationService>>();
 
             var orders = await dbContext.WmsOrders
                 .Include(o => o.WmsOrderItems)
@@ -54,8 +55,12 @@ internal sealed class GeneratePickListsBackgroundService(
             {
                 var systemUser = new SystemUser(orders[0].WarehouseId);
 
-                var generationService = new PickListGenerationService(dbContext, systemUser, allocationService, settings, fcmService, taskLogger);
-                var runResult = await generationService.GenerateAsync(orders, ct);
+                var generationService = new PickListGenerationService(dbContext, systemUser, allocationService, settings, fcmService, taskLogger, generationLogger);
+
+                // DEMO-5: the Cluster to Route switch applies to this route batch run only, so quick-order and
+                // cluster bulk (Bin to Cluster) generation keep their behaviour while it is on.
+                var options = new PickListGenerationOptions { CombineBinAllocation = settings.Value.EnableClusterToRoute };
+                var runResult = await generationService.GenerateAsync(orders, options, ct);
 
                 logger.LogInformation(
                     "Background pick list generation completed. OrdersQueued: {OrdersQueued}, OrdersProcessed: {OrdersProcessed}, PickListsCreated: {PickListsCreated}.",

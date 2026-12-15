@@ -35,18 +35,6 @@ public sealed class PickListGenerationOptions
     /// False (default) keeps the existing behaviour. Ignored when <see cref="CombineAcrossOrders"/> is true.
     /// </summary>
     public bool CombineBinAllocation { get; init; }
-
-    /// <summary>DEMO-5: a copy of these options with <see cref="CombineBinAllocation"/> switched on.</summary>
-    internal PickListGenerationOptions WithCombineBinAllocation() => new()
-    {
-        FixedPriority = FixedPriority,
-        UseRouteOnlyDropZone = UseRouteOnlyDropZone,
-        WorkerIndex = WorkerIndex,
-        BinAllocationMode = BinAllocationMode,
-        CombineAcrossOrders = CombineAcrossOrders,
-        ClusterCapacity = ClusterCapacity,
-        CombineBinAllocation = true
-    };
 }
 
 /// <param name="Result">Counters of the run.</param>

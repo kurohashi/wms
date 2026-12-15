@@ -115,11 +115,11 @@ Used for: quick auto-generation, route batch, cluster batch, manual single order
 | `FixedPriority` | `null` | When set, Step 2 uses this instead of order-based rules (cluster batch uses `5`) |
 | `UseRouteOnlyDropZone` | `false` | Step 3 treats all orders as route-linked for drop zone selection |
 | `WorkerIndex` | `0` | Round-robin start index for worker assignment |
-| `CombineBinAllocation` | `false`; forced on by `PickListSettings:EnableClusterToRoute` | DEMO-5 Cluster to Route: sets `context.IsClusterToRoute` (never applied to a `CombineAcrossOrders` run) |
+| `CombineBinAllocation` | `false`; the route batch run (`GeneratePickListsBackgroundService`) sets it from `PickListSettings:EnableClusterToRoute` | DEMO-5 Cluster to Route: sets `context.IsClusterToRoute` (ignored by a `CombineAcrossOrders` run) |
 
 **DEMO-5: Cluster to Route** (`IsClusterToRoute`, PRD "Combine Bin Allocation" 5.2):
 
-- The switch comes from settings only. While `PickListSettings:EnableClusterToRoute` is on, `GenerateAsync` turns on `CombineBinAllocation` for every standard run.
+- The switch comes from settings only: `PickListSettings:EnableClusterToRoute`, which is off in `appsettings.json`. While it is on, the route batch run (`GeneratePickListsBackgroundService`, queued by `GeneratePickListsCommand`) passes `CombineBinAllocation = true`. `GeneratePickListsCommand` only queues order ids, so it reads no setting. Quick-order, single-order and cluster bulk (Bin to Cluster) runs keep their behaviour while the switch is on. Cluster to Route only picks cluster-bin lines of routed orders, so applying it to those runs would leave their orders without pick lists.
 - Step 5 checks `RouteOrders` and records orders with no active route in `OrdersWithoutRoute`. They do not block the run (CR-02). They are returned on `PickListGenerationRunResult.OrdersWithoutRoute` and logged as a warning.
 - Step 5 only uses cluster-bin lines of route orders. When a cluster bin holds less of a SKU than the orders need, `ClusterShortageAllotter` allots it by priority, then order creation time, earliest first (CR-05). Unmet quantities go to `ClusterShortfalls`.
 - Step 5 builds one pick list per cluster bin (From) with several route drop-off points (CR-03/CR-04, `ShouldStartNewPickList`). `MaxUniqueSkus` and weight limits still split it. The drop-off points are kept in `ClusterToRouteDropOffPoints`, and every pick list is stamped `PickListTypeEnum.ClusterToRoute`.
