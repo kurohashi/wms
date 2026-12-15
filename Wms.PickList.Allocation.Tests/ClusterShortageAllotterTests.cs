@@ -632,3 +632,168 @@ public class Step5SplitRuleTests
         return count;
     }
 }
+
+// DEMO-5 regression guards. (1) With the switch off, the shared split rule must decide exactly like the inline rule
+// Step5BreakIntoPickLists.BuildPickListDrafts used before DEMO-5 (copied verbatim below), for every combination of
+// key differences and every unique-SKU count around the limit. (2) With the switch on, only DropLocationId and
+// Priority are ignored. (3) Allot and Distribute conserve stock for any input (property checks, fixed seeds).
+public class ClusterToRouteRegressionTests
+{
+    // One bit per PickListSplitKey field that may differ between the previous line and the current one.
+    private const int DiffDrop = 1, DiffStorage = 2, DiffPriority = 4, DiffSkill = 8, DiffFromCluster = 16, DiffBin = 32;
+    private const int AllDiffMasks = 64;
+
+    private static readonly Guid Ambient = new("8f6a6c1e-0d7a-4f43-9b0e-3c1d2a5b6e70");
+    private static readonly Guid Chilled = new("1b2c3d4e-5f60-4718-8a9b-0c1d2e3f4a5b");
+    private static readonly DateTime Day = new(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc);
+
+    [Fact]
+    public void SwitchOff_EveryKeyDifferenceAndSkuCount_DecidesLikeThePreDemo5Rule()
+    {
+        for (var mask = 0; mask < AllDiffMasks; mask++)
+        {
+            var (previous, current) = KeysDifferingBy(mask);
+
+            foreach (var maxUniqueSkus in new[] { 1, 3, 30 })
+            {
+                for (var skusInCurrent = 1; skusInCurrent <= maxUniqueSkus; skusInCurrent++)
+                {
+                    foreach (var lineSkuAlreadyInCurrent in new[] { false, true })
+                    {
+                        var uniqueSkusWithLine = skusInCurrent + (lineSkuAlreadyInCurrent ? 0 : 1);
+                        var expected = PreDemo5StartsNewPickList(previous, current, skusInCurrent, lineSkuAlreadyInCurrent, maxUniqueSkus);
+                        var actual = ClusterToRouteRules.ShouldStartNewPickList(
+                            previous, current, uniqueSkusWithLine, maxUniqueSkus, isClusterToRoute: false);
+
+                        Assert.True(
+                            expected == actual,
+                            $"mask {mask}, max {maxUniqueSkus}, skus {skusInCurrent}, sku already in list {lineSkuAlreadyInCurrent}: expected {expected}, got {actual}");
+                    }
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void SwitchOff_ClusterBinChangeAlone_DoesNotSplit()
+    {
+        // The pre-DEMO-5 rule never compared the From bin; only Cluster to Route splits per cluster bin.
+        var (previous, current) = KeysDifferingBy(DiffBin);
+
+        Assert.False(ClusterToRouteRules.ShouldStartNewPickList(previous, current, isClusterToRoute: false));
+        Assert.True(ClusterToRouteRules.ShouldStartNewPickList(previous, current, isClusterToRoute: true));
+    }
+
+    [Fact]
+    public void SwitchOn_OnlyDropLocationAndPriorityAreIgnored_AnyOtherKeyDifferenceSplits()
+    {
+        const int splittingFields = DiffStorage | DiffSkill | DiffFromCluster | DiffBin;
+
+        for (var mask = 0; mask < AllDiffMasks; mask++)
+        {
+            var (previous, current) = KeysDifferingBy(mask);
+            var expected = (mask & splittingFields) != 0;
+
+            Assert.True(
+                expected == ClusterToRouteRules.ShouldStartNewPickList(previous, current, isClusterToRoute: true),
+                $"mask {mask}: expected {expected}");
+        }
+    }
+
+    [Fact]
+    public void Allot_RandomDemands_EveryItemIsAllottedOnceAndAllottedPlusShortEqualsItsDemand()
+    {
+        var random = new Random(25);
+        for (var run = 0; run < 200; run++)
+        {
+            var demands = RandomDemands(random);
+            var available = (decimal)random.Next(0, 120);
+
+            var result = ClusterShortageAllotter.Allot(available, demands);
+
+            Assert.Equal(demands.Count, result.Allotments.Count);
+            foreach (var demand in demands)
+            {
+                var allotted = Assert.Single(result.Allotments, a => a.OrderItemId == demand.OrderItemId).AllottedQuantity;
+                var shortQty = result.Shortfalls.Where(s => s.OrderItemId == demand.OrderItemId).Sum(s => s.ShortQuantity);
+
+                Assert.InRange(allotted, 0m, demand.Quantity);
+                Assert.Equal(demand.Quantity, allotted + shortQty);
+            }
+
+            Assert.Equal(Math.Min(available, demands.Sum(d => d.Quantity)), result.Allotments.Sum(a => a.AllottedQuantity));
+        }
+    }
+
+    [Fact]
+    public void Distribute_RandomPools_BacksEachAllotmentExactlyAndNeverOverdrawsASegment()
+    {
+        var random = new Random(26);
+        for (var run = 0; run < 200; run++)
+        {
+            var pool = Enumerable.Range(0, random.Next(1, 6))
+                .Select(i => (Segment: i, Quantity: (decimal)random.Next(0, 40)))
+                .ToList();
+            var allotment = ClusterShortageAllotter.Allot(pool.Sum(p => p.Quantity), RandomDemands(random));
+
+            var parts = ClusterShortageAllotter.Distribute(pool, allotment.Allotments);
+
+            Assert.All(parts, p => Assert.True(p.Quantity > 0));
+            foreach (var a in allotment.Allotments)
+                Assert.Equal(a.AllottedQuantity, parts.Where(p => p.Allotment.OrderItemId == a.OrderItemId).Sum(p => p.Quantity));
+            foreach (var (segment, quantity) in pool)
+                Assert.True(parts.Where(p => p.Segment == segment).Sum(p => p.Quantity) <= quantity, $"segment {segment} overdrawn");
+
+            // Stock rows are consumed in pool order (Step 5 passes the cluster bin's allocation rows in their order).
+            var segments = parts.Select(p => p.Segment).ToList();
+            Assert.Equal(segments.OrderBy(s => s), segments);
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    // Verbatim from Step5BreakIntoPickLists.BuildPickListDrafts before DEMO-5, for a pick list that already exists
+    // (current is not null): keyChanged || skuLimitExceeded.
+    private static bool PreDemo5StartsNewPickList(
+        PickListSplitKey current,
+        PickListSplitKey line,
+        int skusInCurrent,
+        bool lineSkuAlreadyInCurrent,
+        int effectiveMaxSkus)
+    {
+        var keyChanged = line.DropLocationId != current.DropLocationId
+                         || line.StorageTypeId != current.StorageTypeId
+                         || line.Priority != current.Priority
+                         || line.SkillId != current.SkillId
+                         || line.IsFromClusterBin != current.IsFromClusterBin;
+
+        var skuLimitExceeded = !lineSkuAlreadyInCurrent && skusInCurrent >= effectiveMaxSkus;
+
+        return keyChanged || skuLimitExceeded;
+    }
+
+    private static (PickListSplitKey Previous, PickListSplitKey Current) KeysDifferingBy(int mask)
+    {
+        var previous = new PickListSplitKey(501L, Ambient, 4, 9L, true, 1L);
+        var current = new PickListSplitKey(
+            (mask & DiffDrop) != 0 ? 502L : 501L,
+            (mask & DiffStorage) != 0 ? Chilled : Ambient,
+            (mask & DiffPriority) != 0 ? 5 : 4,
+            (mask & DiffSkill) != 0 ? (long?)null : 9L,
+            (mask & DiffFromCluster) == 0,
+            (mask & DiffBin) != 0 ? 2L : 1L);
+
+        return (previous, current);
+    }
+
+    private static List<RouteOrderDemand> RandomDemands(Random random) =>
+        Enumerable.Range(1, random.Next(1, 8))
+            .Select(i => new RouteOrderDemand(
+                i,
+                i * 10L,
+                7L,
+                random.Next(1, 4),
+                Day.AddMinutes(random.Next(0, 100)),
+                random.Next(0, 30)))
+            .ToList();
+}
