@@ -69,10 +69,9 @@ public static class PickListEndpoints
             {
                 return Results.BadRequest(ApiResponse.Fail(ex.Message));
             }
-            catch (Exception ex)
-            {
-                return Results.Problem(title: "Internal Server Error", detail: ex.Message, statusCode: StatusCodes.Status500InternalServerError);
-            }
+            // Unexpected exceptions (EF/Npgsql, cancellation, etc.) are left to the host's
+            // exception-handling middleware so they get logged server-side and the client
+            // receives a generic 500 without internal details.
         })
         .WithName("GenerateClusterCombinedPickLists");
 
