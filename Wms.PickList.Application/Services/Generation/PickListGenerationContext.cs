@@ -1,5 +1,6 @@
 using Wms.Domain.Entities;
 using Wms.PickList.Application.Command;
+using Wms.PickList.Application.Enums;
 using PickListEntity = Wms.Domain.Entities.PickList;
 
 namespace Wms.PickList.Application.Services.Generation;
@@ -38,6 +39,26 @@ internal sealed class PickListGenerationContext
     /// Maximum number of unique SKUs allowed in a single pick list (default: 30).
     /// </summary>
     public int MaxUniqueSkus { get; init; } = 30;
+
+    /// <summary>
+    /// DEMO-4: Full Bin Only / All Bin filter applied by Step 5's combined branch.
+    /// </summary>
+    public BinAllocationModeEnum BinAllocationMode { get; init; } = BinAllocationModeEnum.AllBin;
+
+    /// <summary>
+    /// DEMO-4: when true, Step 5 combines all orders' lines into shared PickingToCluster pick lists.
+    /// </summary>
+    public bool CombineAcrossOrders { get; init; }
+
+    /// <summary>
+    /// DEMO-4: maximum number of distinct orders on one combined pick list. 0 means no cap.
+    /// </summary>
+    public int ClusterCapacity { get; init; }
+
+    /// <summary>
+    /// DEMO-4: orders that had at least one allocated line dropped by the Full Bin Only filter (only partly covered).
+    /// </summary>
+    public HashSet<long> OrdersWithExcludedLines { get; } = [];
 
     /// <summary>
     /// In-memory order item allocations loaded from persisted InventoryAllocation rows (Step 1 output).

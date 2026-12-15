@@ -49,7 +49,10 @@ public sealed class PickListGenerationService(
             WorkerIndex = options.WorkerIndex,
             FixedPriority = options.FixedPriority,
             UseRouteOnlyDropZone = options.UseRouteOnlyDropZone,
-            MaxUniqueSkus = _maxUniqueSkus
+            MaxUniqueSkus = _maxUniqueSkus,
+            BinAllocationMode = options.BinAllocationMode,
+            CombineAcrossOrders = options.CombineAcrossOrders,
+            ClusterCapacity = options.ClusterCapacity
         };
 
         await _pipeline.ExecuteAsync(context, ct);
