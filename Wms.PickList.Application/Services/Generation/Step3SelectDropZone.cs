@@ -33,14 +33,6 @@ internal sealed class Step3SelectDropZone(WmsDbContextWrite dbContext) : PickLis
             .Select(g => new { OrderId = g.Key, RouteId = g.Select(ro => ro.RouteId).First() })
             .ToDictionaryAsync(x => x.OrderId, x => x.RouteId, ct);
 
-        // DEMO-5 (CR-02): in a Cluster to Route run, every order should have a route. Those that do not are only
-        // recorded (the user is nudged); they never block the run, and Step 5 leaves them out.
-        if (context.IsClusterToRoute)
-        {
-            foreach (var order in context.Orders.Where(o => !orderRouteMap.ContainsKey(o.Id)))
-                context.OrdersWithoutRoute.Add(order.Id);
-        }
-
         var routeIds = orderRouteMap.Values.Distinct().ToList();
 
         // 1.2 Route drop bins when separate zone picking is off.
@@ -144,13 +136,6 @@ internal sealed class Step3SelectDropZone(WmsDbContextWrite dbContext) : PickLis
                             zoneSettingsByCode,
                             storageTypeCodesByUuid)
                         : null;
-
-            // DEMO-5 (CR-02): an order without a route never blocks a Cluster to Route run.
-            if (dropBin is null && context.OrdersWithoutRoute.Contains(order.Id))
-            {
-                draft.DropLocationId = null;
-                continue;
-            }
 
             if (dropBin is null)
                 throw new BusinessRuleException($"No suitable drop bin found for order {order.UniqueOrderId} (route: {isRouteOrder}, cluster: {hasCluster}).");

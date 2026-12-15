@@ -18,9 +18,8 @@
 		<!-- DEMO-4: the pure Bin to Cluster combiner and the enum it reads. -->
 		<Compile Include="..\Wms.PickList.Application\Services\Generation\ClusterBinCombiner.cs" Link="Generation\ClusterBinCombiner.cs" />
 		<Compile Include="..\Wms.PickList.Application\Enums\BinAllocationModeEnum.cs" Link="Enums\BinAllocationModeEnum.cs" />
-		<!-- DEMO-5: the pure Cluster to Route allotter and the pure (EF-free) partial of Step 5. -->
+		<!-- DEMO-5: the pure Cluster to Route shortage allotter. -->
 		<Compile Include="..\Wms.PickList.Application\Services\Generation\ClusterShortageAllotter.cs" Link="Generation\ClusterShortageAllotter.cs" />
-		<Compile Include="..\Wms.PickList.Application\Services\Generation\Step5BreakIntoPickLists.SplitKey.cs" Link="Generation\Step5BreakIntoPickLists.SplitKey.cs" />
 	</ItemGroup>
 
 	<ItemGroup>

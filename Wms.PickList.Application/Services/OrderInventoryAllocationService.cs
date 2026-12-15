@@ -1,5 +1,7 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Wms.Domain.Entities;
+using Wms.PickList.Application.Common;
 using Wms.Domain.Enums;
 using Wms.Persistence.DbContexts;
 using Wms.PickList.Application.Dto;
@@ -13,8 +15,13 @@ namespace Wms.PickList.Application.Services;
 /// Warehouse-level inventory is already deducted at order placement.
 /// Which bins and batches are taken is decided by <see cref="CombineBinAllocationPlanner"/> (DEMO-3).
 /// </summary>
-public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
+public sealed class OrderInventoryAllocationService(
+    WmsDbContextWrite dbContext,
+    IOptions<PickListSettings>? settings = null)
 {
+    /// <summary>DEMO-5: PickListSettings.EnableClusterToRoute; when on, route orders may take cluster-bin stock.</summary>
+    private readonly bool _enableClusterToRoute = settings?.Value?.EnableClusterToRoute ?? false;
+
     private sealed record BinStockRow(
         LocationInventoryBatch LocationBatch,
         long BinId,
@@ -25,7 +32,7 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
         decimal Velocity);
 
     public Task<AllocateOrderInventoryResult> AllocateAsync(long orderId, CancellationToken ct = default) =>
-        AllocateAsync(orderId, allowClusterBins: false, ct);
+        AllocateAsync(orderId, allowClusterBins: _enableClusterToRoute, ct);
 
     /// <param name="orderId">The order to allocate.</param>
     /// <param name="allowClusterBins">DEMO-5 Cluster to Route: when true, cluster bins (IsClusterBased) may supply

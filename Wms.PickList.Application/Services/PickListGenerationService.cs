@@ -26,19 +26,27 @@ public sealed class PickListGenerationService(
     private readonly Step6AssignWorker _assignWorkerStep = new(dbContext, currentUser, fcmService, taskLogger);
     private readonly int _maxUniqueSkus = settings?.Value?.MaxUniqueSkus is > 0 ? settings.Value.MaxUniqueSkus : 30;
 
-    /// <summary>DEMO-5: PickListSettings.EnableClusterToRoute, used when the caller passes no options.</summary>
+    /// <summary>
+    /// DEMO-5: PickListSettings.EnableClusterToRoute. The switch comes from settings only (no per-request flag), so
+    /// while it is on every standard GenerateAsync run (commands and background services alike) is a Cluster to Route run.
+    /// </summary>
     private readonly bool _enableClusterToRoute = settings?.Value?.EnableClusterToRoute ?? false;
 
     public Task<PickListGenerationRunResult> GenerateAsync(
         IReadOnlyList<WmsOrder> orders,
         CancellationToken ct = default) =>
-        GenerateAsync(orders, new PickListGenerationOptions { CombineBinAllocation = _enableClusterToRoute }, ct);
+        GenerateAsync(orders, new PickListGenerationOptions(), ct);
 
     public async Task<PickListGenerationRunResult> GenerateAsync(
         IReadOnlyList<WmsOrder> orders,
         PickListGenerationOptions options,
         CancellationToken ct = default)
     {
+        // DEMO-5: callers build their own options, so the settings switch is applied here. The DEMO-4 combined
+        // (Bin to Cluster) run keeps precedence and is never turned into a Cluster to Route run.
+        if (_enableClusterToRoute && !options.CombineBinAllocation && !options.CombineAcrossOrders)
+            options = options.WithCombineBinAllocation();
+
         var counters = new PickListGenerationCounters();
         if (orders.Count == 0)
             return new PickListGenerationRunResult(counters.ToResult(), options.WorkerIndex);

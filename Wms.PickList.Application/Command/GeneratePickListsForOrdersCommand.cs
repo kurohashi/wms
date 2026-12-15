@@ -57,13 +57,9 @@ public sealed class GeneratePickListsForOrdersCommand(
             var options = command.UseClusterPriority
                 ? new PickListGenerationOptions
                 {
-                    FixedPriority = PickListGenerationOptions.ClusterOrderPriority,
-                    CombineBinAllocation = settings.Value.EnableClusterToRoute
+                    FixedPriority = PickListGenerationOptions.ClusterOrderPriority
                 }
-                : new PickListGenerationOptions
-                {
-                    CombineBinAllocation = settings.Value.EnableClusterToRoute
-                };
+                : new PickListGenerationOptions();
 
             var runResult = await _generationService.GenerateAsync(orders, options, ct);
             return runResult.Result;
