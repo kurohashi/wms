@@ -323,23 +323,6 @@ Increments `PickListsCreated`.
 
 For normal generation (not short-pick): sets `order.IsPicklistCreated = true` when any item from that order landed on a pick list → `OrdersMarkedGenerated++`.
 
-#### 5d. Combined Bin to Cluster branch (DEMO-4, `context.CombineAcrossOrders = true`)
-
-Started by `POST /picklist/cluster/{clusterId}/combine-bins?mode=AllBin|FullBinOnly&clusterCapacity=N`
-(`GenerateClusterCombinedPickListsCommand`). It replaces 5a–5c for that run:
-
-1. Keep only Bulk = 1 lines (`OrderItemAllocationDraft.IsBulkPick`).
-2. `ClusterBinCombiner.FilterFullBins`: `AllBin` keeps every line. `FullBinOnly` keeps a (BinId, SkuId) group only when the
-   sum of AllocatedQty across the run's orders is >= its StockOnHand (`get_bin_available_stock_by_sku_list`, summed over
-   batch rows). Orders that lost a line go into `context.OrdersWithExcludedLines`.
-3. `ClusterBinCombiner.SortByBin`, then `ClusterBinCombiner.ChunkByOrderCapacity(lines, context.ClusterCapacity)`: at most
-   N distinct orders per chunk (`PickListSettings:ClusterCapacity`, default 20, 0 = no cap).
-4. Each chunk gets one drop location (first cluster bin Step 3 chose, or null) and its best priority, and is then split by
-   skill (zone) / weight capacity / max SKUs through `BuildPickListDrafts`.
-5. Persisted as in 5b with `PickListType = PickListTypeEnum.PickingToCluster`. Each order item is still its own PickListItem.
-6. `IsPicklistCreated = true` only for orders fully on the pick lists and not in `OrdersWithExcludedLines`, so a later run
-   can pick up the rest.
-
 ---
 
 ### Step 6 — `Step6AssignWorker`

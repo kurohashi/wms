@@ -4,7 +4,7 @@ namespace Wms.PickList.Application.Services.Generation;
 
 /// <summary>
 /// The fields of an allocation line that the Bin to Cluster combiner reads.
-/// Implemented by <see cref="PickListAllocationLineDraft"/>; kept separate so the combiner has no EF / domain dependency.
+/// Step 5 adapts each PickListAllocationLineDraft to it, so the combiner has no EF / domain dependency.
 /// </summary>
 internal interface IClusterBinLine
 {

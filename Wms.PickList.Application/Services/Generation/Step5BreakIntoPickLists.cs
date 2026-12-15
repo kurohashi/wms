@@ -88,11 +88,11 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
             .Select(d => d.OrderItem.Id)
             .ToHashSet();
 
-        var allLines = context.AllocationLines.ToList();
-        var bulkLines = allLines.Where(l => bulkOrderItemIds.Contains(l.OrderItem.Id)).ToList();
+        var allLines = context.AllocationLines.Select(l => new CombinedLine(l)).ToList();
+        var bulkLines = allLines.Where(l => bulkOrderItemIds.Contains(l.Draft.OrderItem.Id)).ToList();
 
         var stockOnHand = context.BinAllocationMode == BinAllocationModeEnum.FullBinOnly
-            ? await LoadStockOnHandAsync(context.WarehouseId, bulkLines, ct)
+            ? await LoadStockOnHandAsync(context.WarehouseId, bulkLines.Select(l => l.Draft).ToList(), ct)
             : new Dictionary<(long BinId, long SkuId), decimal>();
 
         var keptLines = ClusterBinCombiner.FilterFullBins(bulkLines, context.BinAllocationMode, stockOnHand);
@@ -104,7 +104,7 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
             return;
 
         var allocationIds = keptLines
-            .Select(l => l.InventoryAllocationId)
+            .Select(l => l.Draft.InventoryAllocationId)
             .Distinct()
             .ToList();
 
@@ -121,9 +121,9 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
         {
             // One combined pick list per chunk: one cluster drop location (the first cluster bin Step 3 chose for
             // the chunk, null when none was free - BC-08) and the most urgent priority of its orders.
-            var dropLocationId = chunk.Select(l => l.DropLocationId).FirstOrDefault(d => d.HasValue);
-            var priority = chunk.Min(l => l.Priority);
-            var combinedLines = chunk.Select(l => WithCombinedKey(l, dropLocationId, priority)).ToList();
+            var dropLocationId = chunk.Select(l => l.Draft.DropLocationId).FirstOrDefault(d => d.HasValue);
+            var priority = chunk.Min(l => l.Draft.Priority);
+            var combinedLines = chunk.Select(l => WithCombinedKey(l.Draft, dropLocationId, priority)).ToList();
 
             foreach (var draft in BuildPickListDrafts(combinedLines, context.MaxUniqueSkus))
             {
@@ -181,6 +181,25 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
         return rows
             .GroupBy(r => (r.BinId, r.SkuId))
             .ToDictionary(g => g.Key, g => (decimal)g.Sum(r => r.StockOnHand));
+    }
+
+    /// <summary>
+    /// Adapts a <see cref="PickListAllocationLineDraft"/> to <see cref="IClusterBinLine"/> so the pure
+    /// <see cref="ClusterBinCombiner"/> can read it without depending on the domain types.
+    /// </summary>
+    private sealed class CombinedLine(PickListAllocationLineDraft draft) : IClusterBinLine
+    {
+        public PickListAllocationLineDraft Draft { get; } = draft;
+
+        public long OrderId => Draft.Order.Id;
+
+        public long BinId => Draft.BinId;
+
+        public long SkuId => Draft.SkuId;
+
+        public decimal AllocatedQty => Draft.AllocatedQty;
+
+        public decimal? BinSequence => Draft.BinSequence;
     }
 
     private static PickListAllocationLineDraft WithCombinedKey(
