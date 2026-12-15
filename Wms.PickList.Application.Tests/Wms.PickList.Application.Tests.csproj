@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<IsPackable>false</IsPackable>
+		<IsTestProject>true</IsTestProject>
+	</PropertyGroup>
+
+	<!--
+		DEMO-5: the test project named by the approved plan for Cluster to Route.
+		Wms.PickList.Application cannot build in this repository (Wms.Domain, Wms.Persistence,
+		Wms.Infrastructure, Wms.Work.Application, Wms.Inventory.Application and the Dit.* packages are
+		not in it), so the pure Cluster to Route source (ClusterShortageAllotter and ClusterToRouteRules,
+		which Step5BreakIntoPickLists delegates to) is compiled straight into this test assembly.
+	-->
+	<ItemGroup>
+		<Compile Include="..\Wms.PickList.Application\Services\Generation\ClusterShortageAllotter.cs" Link="Generation\ClusterShortageAllotter.cs" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+		<PackageReference Include="xunit" Version="2.9.3" />
+		<PackageReference Include="xunit.runner.visualstudio" Version="3.1.4">
+			<IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+			<PrivateAssets>all</PrivateAssets>
+		</PackageReference>
+	</ItemGroup>
+
+</Project>
