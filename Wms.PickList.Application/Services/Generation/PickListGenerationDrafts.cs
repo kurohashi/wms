@@ -56,9 +56,12 @@ internal sealed class BinAllocationDraft
     public decimal? BinSequence { get; init; }
 }
 
-internal sealed class PickListAllocationLineDraft
+internal sealed class PickListAllocationLineDraft : IClusterBinLine
 {
     public required WmsOrder Order { get; init; }
+
+    // DEMO-4: lets ClusterBinCombiner group lines by order without a domain dependency.
+    long IClusterBinLine.OrderId => Order.Id;
 
     public required WmsOrderItem OrderItem { get; init; }
 

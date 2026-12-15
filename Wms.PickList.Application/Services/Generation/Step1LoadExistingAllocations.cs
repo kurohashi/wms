@@ -98,32 +98,33 @@ internal sealed class Step1LoadExistingAllocations(WmsDbContextWrite dbContext, 
                 continue;
             }
 
+            // DEMO-4 prerequisite: restored. Without these drafts Step 4 has no lines and nothing is generated.
+            // FromBin is nullable (see binIds above), so it is coalesced to 0 before the skill lookup. The query
+            // only includes FromBinNavigation (no LocationBatch), so the bin comes from FromBinNavigation.
             foreach (var allocation in itemAllocations)
             {
-                //var binId = allocation.FromBin;
-                //skillsByBin.TryGetValue(binId, out var skill);
-                //var pickBin = allocation.FromBin is > 0
-                //    ? allocation.FromBinNavigation ?? allocation.LocationBatch?.Location
-                //    : allocation.LocationBatch?.Location;
+                var binId = allocation.FromBin ?? 0;
+                skillsByBin.TryGetValue(binId, out var skill);
+                var pickBin = allocation.FromBin is > 0 ? allocation.FromBinNavigation : null;
 
-                //draft.BinAllocations.Add(new BinAllocationDraft
-                //{
-                //    InventoryAllocationId = allocation.Id,
-                //    LocationBatchId = allocation.LocationBatchId ?? 0,
-                //    BinId = binId,
-                //    BatchId = allocation.BatchId ?? allocation.LocationBatch?.BatchId ?? 0,
-                //    InventoryStockId = allocation.InventoryStockId,
-                //    AllocatedQty = allocation.AllocatedQty,
-                //    BatchExpiry = allocation.Batch?.ExpiryDate ?? allocation.LocationBatch?.Batch?.ExpiryDate,
-                //    IsPickable = pickBin?.IsPickable ?? false,
-                //    IsRoutable = pickBin?.IsRoutable ?? false,
-                //    IsFromClusterBin = pickBin?.IsClusterBased ?? false,
-                //    BinStorageType = pickBin?.StorageType,
-                //    StorageTypeId = pickBin?.StorageTypeUuid,
-                //    SkillId = skill.SkillId == 0 ? null : skill.SkillId,
-                //    SkillCapacity = skill.Capacity,
-                //    BinSequence = pickBin?.Sequence
-                //});
+                draft.BinAllocations.Add(new BinAllocationDraft
+                {
+                    InventoryAllocationId = allocation.Id,
+                    LocationBatchId = allocation.LocationBatchId ?? 0,
+                    BinId = binId,
+                    BatchId = allocation.BatchId ?? 0,
+                    InventoryStockId = allocation.InventoryStockId,
+                    AllocatedQty = allocation.AllocatedQty,
+                    BatchExpiry = allocation.Batch?.ExpiryDate,
+                    IsPickable = pickBin?.IsPickable ?? false,
+                    IsRoutable = pickBin?.IsRoutable ?? false,
+                    IsFromClusterBin = pickBin?.IsClusterBased ?? false,
+                    BinStorageType = pickBin?.StorageType,
+                    StorageTypeId = pickBin?.StorageTypeUuid,
+                    SkillId = skill.SkillId == 0 ? null : skill.SkillId,
+                    SkillCapacity = skill.Capacity,
+                    BinSequence = pickBin?.Sequence
+                });
             }
 
             var allocatedQty = itemAllocations.Sum(a => a.AllocatedQty);

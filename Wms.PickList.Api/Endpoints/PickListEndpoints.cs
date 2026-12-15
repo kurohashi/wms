@@ -7,6 +7,7 @@ using Wms.Infrastructure.Background;
 using Wms.Order.Application.Command;
 using Wms.PickList.Application.Command;
 using Wms.PickList.Application.Dto;
+using Wms.PickList.Application.Enums;
 using Wms.PickList.Application.Query;
 
 namespace Wms.PickList.Api.Endpoints;
@@ -35,6 +36,45 @@ public static class PickListEndpoints
                     response.Message));
         }).AllowAnonymous()
         .WithName("GeneratePickLists");
+
+        // POST /picklist/cluster/{clusterId}/combine-bins — DEMO-4 Bin to Cluster: combine a cluster's allocations
+        // into PickingToCluster pick lists. mode = AllBin (default) | FullBinOnly; clusterCapacity overrides
+        // PickListSettings:ClusterCapacity (max distinct orders per pick list, 0 = no cap).
+        group.MapPost("/cluster/{clusterId}/combine-bins", async (
+            string clusterId,
+            [FromQuery] BinAllocationModeEnum? mode,
+            [FromQuery] int? clusterCapacity,
+            IDispatcher dispatcher,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var result = await dispatcher.SendAsync<GenerateClusterCombinedPickListsCommand, GenerateClusterCombinedPickListsResultDto>(
+                    new GenerateClusterCombinedPickListsCommand(clusterId, mode ?? BinAllocationModeEnum.AllBin, clusterCapacity),
+                    ct);
+
+                return Results.Ok(ApiResponse<GenerateClusterCombinedPickListsResultDto>.Ok(
+                    result,
+                    "Cluster pick lists generated successfully."));
+            }
+            catch (NotFoundException ex)
+            {
+                return Results.NotFound(ApiResponse.Fail(ex.Message));
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return Results.NotFound(ApiResponse.Fail(ex.Message));
+            }
+            catch (BusinessRuleException ex)
+            {
+                return Results.BadRequest(ApiResponse.Fail(ex.Message));
+            }
+            catch (Exception ex)
+            {
+                return Results.Problem(title: "Internal Server Error", detail: ex.Message, statusCode: StatusCodes.Status500InternalServerError);
+            }
+        })
+        .WithName("GenerateClusterCombinedPickLists");
 
         // POST /picklists â€” Create Pick List
         group.MapPost("/", async (CreatePickListRequestDto request, IDispatcher dispatcher, CancellationToken ct) =>

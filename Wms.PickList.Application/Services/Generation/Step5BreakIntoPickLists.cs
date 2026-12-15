@@ -2,6 +2,8 @@ using Microsoft.EntityFrameworkCore;
 using Wms.Domain.Entities;
 using Wms.Domain.Enums;
 using Wms.Persistence.DbContexts;
+using Wms.PickList.Application.Dto;
+using Wms.PickList.Application.Enums;
 using PickListEntity = Wms.Domain.Entities.PickList;
 using Task = System.Threading.Tasks.Task;
 
@@ -18,6 +20,12 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
         if (context.AllocationLines.Count == 0)
             return;
 
+        if (context.CombineAcrossOrders)
+        {
+            await ExecuteCombinedAsync(context, ct);
+            return;
+        }
+
         var pickListDrafts = BuildPickListDrafts(context.AllocationLines, context.MaxUniqueSkus);
         var allocationIds = context.AllocationLines
             .Select(l => l.InventoryAllocationId)
@@ -31,121 +39,7 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
 
         foreach (var draft in pickListDrafts)
         {
-            if (draft.Lines.Count == 0)
-                continue;
-
-            var pickListNumber = await DbContext.Database
-                .SqlQuery<string>($"""
-                    SELECT GeneratePicklistNumberWH({context.WarehouseId}) AS "Value"
-                """)
-                .FirstAsync(ct);
-
-            var firstLine = draft.Lines[0];
-            var pickList = new PickListEntity
-            {
-                PickListUuid = Guid.NewGuid(),
-                PickListNumber = pickListNumber,
-                WarehouseId = context.WarehouseId,
-                //StorageTypeId = draft.StorageTypeId,
-                DropLocationId = draft.DropLocationId,
-                Priority = draft.Priority,
-                Status = nameof(PickListStatus.PENDING),
-                IsActive = true,
-                IsDeleted = false,
-                CreatedDate = context.Now,
-                CreatedBy = "picklist-generator"
-            };
-
-            foreach (var itemGroup in draft.Lines.GroupBy(l => l.OrderItem.Id))
-            {
-                var firstItemLine = itemGroup.First();
-                var pickListItem = new PickListItem
-                {
-                    PickListItemUuid = Guid.NewGuid(),
-                    SkuId = firstItemLine.SkuId,
-                    OrderItemId = firstItemLine.OrderItem.Id,
-                    RequestedQty = firstItemLine.RequestedQty,
-                    AllocatedQty = itemGroup.Sum(l => l.AllocatedQty),
-                    PickedQty = 0m,
-                    Uom = firstItemLine.OrderItem.Unit,
-                    Status = firstItemLine.ItemStatus ?? PickListItemStatus.INVENTORY_ASSIGNED.ToString(),
-                    IsActive = true,
-                    IsDeleted = false,
-                    CreatedDate = context.Now
-                };
-
-                var sequence = 1;
-                foreach (var line in itemGroup)
-                {
-                    if (!allocationsById.TryGetValue(line.InventoryAllocationId, out var allocation))
-                        continue;
-
-                    if (allocation.PickListItem == null)
-                    {
-                        // First chunk assigned to a picklist: update original allocation
-                        allocation.PickListItem = pickListItem;
-                        allocation.AllocatedQty = (int)line.AllocatedQty;
-                        allocation.Sequence = sequence++;
-                        allocation.ModifiedDate = context.Now;
-                        pickListItem.InventoryAllocations.Add(allocation);
-
-                        var reservation = allocation.BinInventoryReservations.FirstOrDefault();
-                        if (reservation != null)
-                        {
-                            reservation.ReservedQty = (int)line.AllocatedQty;
-                            reservation.PickedQty = (int)line.AllocatedQty;
-                            reservation.UpdatedAt = context.Now;
-                        }
-                    }
-                    else
-                    {
-                        // Split chunk: create a new InventoryAllocation and BinInventoryReservation row
-                        var splitAllocation = new InventoryAllocation
-                        {
-                            OrderItemId = allocation.OrderItemId,
-                            FromBin = allocation.FromBin,
-                            LocationBatchId = allocation.LocationBatchId,
-                            BatchId = allocation.BatchId,
-                            AllocatedQty = (int)line.AllocatedQty,
-                            InventoryStockId = allocation.InventoryStockId,
-                            StrategyUsed = allocation.StrategyUsed,
-                            Sequence = sequence++,
-                            IsActive = true,
-                            IsDeleted = false,
-                            CreatedDate = context.Now,
-                            IsPickable = allocation.IsPickable,
-                            PickListItem = pickListItem
-                        };
-                        DbContext.InventoryAllocations.Add(splitAllocation);
-                        pickListItem.InventoryAllocations.Add(splitAllocation);
-
-                        var originalRes = allocation.BinInventoryReservations.FirstOrDefault();
-                        if (originalRes != null)
-                        {
-                            var splitReservation = new BinInventoryReservation
-                            {
-                                InventoryAllocation = splitAllocation,
-                                LocationInventoryBatchId = originalRes.LocationInventoryBatchId,
-                                Status = nameof(InventoryStatus.RESERVED),
-                                BinId = originalRes.BinId,
-                                ReservedQty = (int)line.AllocatedQty,
-                                PickedQty = (int)line.AllocatedQty,
-                                Skuid = originalRes.Skuid,
-                                OrderItemId = originalRes.OrderItemId,
-                                CreatedAt = context.Now,
-                                IsSold = false
-                            };
-                            DbContext.BinInventoryReservations.Add(splitReservation);
-                        }
-                    }
-                }
-
-                pickList.PickListItems.Add(pickListItem);
-            }
-
-            DbContext.PickLists.Add(pickList);
-            context.PickLists.Add(pickList);
-            context.Counters.PickListsCreated++;
+            await PersistPickListAsync(context, draft, allocationsById, ct);
         }
 
         if (context.ShortPickOrderItems is null && context.PickLists.Count > 0)
@@ -178,6 +72,268 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// DEMO-4 Bin to Cluster: combine the lines of every order in the run into shared PickingToCluster pick lists.
+    /// Only Bulk = 1 items (BC-03). Full Bin Only drops bin+SKU groups the run does not empty (BC-02). Lines are
+    /// sorted by bin, chunked by cluster capacity (max distinct orders per pick list), then split by skill (zone)
+    /// and skill weight capacity through the existing <see cref="BuildPickListDrafts"/> (BC-05).
+    /// One PickListItem is still created per order item, so every allocation stays traceable to its order.
+    /// </summary>
+    private async Task ExecuteCombinedAsync(PickListGenerationContext context, CancellationToken ct)
+    {
+        var bulkOrderItemIds = context.OrderItemDrafts
+            .Where(d => d.IsBulkPick)
+            .Select(d => d.OrderItem.Id)
+            .ToHashSet();
+
+        var allLines = context.AllocationLines.ToList();
+        var bulkLines = allLines.Where(l => bulkOrderItemIds.Contains(l.OrderItem.Id)).ToList();
+
+        var stockOnHand = context.BinAllocationMode == BinAllocationModeEnum.FullBinOnly
+            ? await LoadStockOnHandAsync(context.WarehouseId, bulkLines, ct)
+            : new Dictionary<(long BinId, long SkuId), decimal>();
+
+        var keptLines = ClusterBinCombiner.FilterFullBins(bulkLines, context.BinAllocationMode, stockOnHand);
+
+        foreach (var orderId in ClusterBinCombiner.OrdersWithExcludedLines(allLines, keptLines))
+            context.OrdersWithExcludedLines.Add(orderId);
+
+        if (keptLines.Count == 0)
+            return;
+
+        var allocationIds = keptLines
+            .Select(l => l.InventoryAllocationId)
+            .Distinct()
+            .ToList();
+
+        var allocationsById = await DbContext.InventoryAllocations
+            .Include(a => a.BinInventoryReservations)
+            .Where(a => allocationIds.Contains(a.Id))
+            .ToDictionaryAsync(a => a.Id, ct);
+
+        var chunks = ClusterBinCombiner.ChunkByOrderCapacity(
+            ClusterBinCombiner.SortByBin(keptLines),
+            context.ClusterCapacity);
+
+        foreach (var chunk in chunks)
+        {
+            // One combined pick list per chunk: one cluster drop location (the first cluster bin Step 3 chose for
+            // the chunk, null when none was free - BC-08) and the most urgent priority of its orders.
+            var dropLocationId = chunk.Select(l => l.DropLocationId).FirstOrDefault(d => d.HasValue);
+            var priority = chunk.Min(l => l.Priority);
+            var combinedLines = chunk.Select(l => WithCombinedKey(l, dropLocationId, priority)).ToList();
+
+            foreach (var draft in BuildPickListDrafts(combinedLines, context.MaxUniqueSkus))
+            {
+                var pickList = await PersistPickListAsync(context, draft, allocationsById, ct);
+                if (pickList is not null)
+                    pickList.PickListType = PickListTypeEnum.PickingToCluster;
+            }
+        }
+
+        if (context.ShortPickOrderItems is not null || context.PickLists.Count == 0)
+            return;
+
+        var allocatedOrderItemIds = context.PickLists
+            .SelectMany(p => p.PickListItems)
+            .Select(i => i.OrderItemId)
+            .Where(id => id.HasValue)
+            .Select(id => id!.Value)
+            .ToHashSet();
+
+        foreach (var order in context.Orders)
+        {
+            if (!order.WmsOrderItems.Any(i => allocatedOrderItemIds.Contains(i.Id)))
+                continue;
+
+            // An order with items left out of this run (not allocated, not bulk, or a partial bin under
+            // Full Bin Only) is only partly covered: leave it open so a later run can pick up the rest.
+            if (!order.WmsOrderItems.All(i => allocatedOrderItemIds.Contains(i.Id)))
+                context.OrdersWithExcludedLines.Add(order.Id);
+
+            if (context.OrdersWithExcludedLines.Contains(order.Id))
+                continue;
+
+            order.IsPicklistCreated = true;
+            order.UpdatedAt = context.Now;
+            context.Counters.OrdersMarkedGenerated++;
+        }
+    }
+
+    /// <summary>
+    /// StockOnHand per (BinId, SkuId), summed over the batch rows of get_bin_available_stock_by_sku_list.
+    /// </summary>
+    private async Task<Dictionary<(long BinId, long SkuId), decimal>> LoadStockOnHandAsync(
+        long warehouseId,
+        IReadOnlyList<PickListAllocationLineDraft> lines,
+        CancellationToken ct)
+    {
+        var skuIdsArray = lines.Select(l => l.SkuId).Distinct().ToArray();
+        if (skuIdsArray.Length == 0)
+            return [];
+
+        var rows = await DbContext.Database
+            .SqlQuery<BinAvailableStockDetailDto>($"SELECT * FROM get_bin_available_stock_by_sku_list({skuIdsArray}, {warehouseId}, NULL::bigint[], false)")
+            .ToListAsync(ct);
+
+        return rows
+            .GroupBy(r => (r.BinId, r.SkuId))
+            .ToDictionary(g => g.Key, g => (decimal)g.Sum(r => r.StockOnHand));
+    }
+
+    private static PickListAllocationLineDraft WithCombinedKey(
+        PickListAllocationLineDraft line,
+        long? dropLocationId,
+        int priority) => new()
+    {
+        Order = line.Order,
+        OrderItem = line.OrderItem,
+        SkuId = line.SkuId,
+        RequestedQty = line.RequestedQty,
+        AllocatedQty = line.AllocatedQty,
+        Priority = priority,
+        DropLocationId = dropLocationId,
+        StorageTypeId = line.StorageTypeId,
+        IsFromClusterBin = line.IsFromClusterBin,
+        InventoryAllocationId = line.InventoryAllocationId,
+        LocationBatchId = line.LocationBatchId,
+        BinId = line.BinId,
+        BatchId = line.BatchId,
+        InventoryStockId = line.InventoryStockId,
+        SkillId = line.SkillId,
+        SkillCapacity = line.SkillCapacity,
+        BinSequence = line.BinSequence,
+        ItemStatus = line.ItemStatus
+    };
+
+    /// <summary>
+    /// Persists one pick list draft: creates the PickList and its PickListItems and links (or splits) the
+    /// existing InventoryAllocation / BinInventoryReservation rows. Returns null for an empty draft.
+    /// </summary>
+    private async Task<PickListEntity?> PersistPickListAsync(
+        PickListGenerationContext context,
+        PickListDraft draft,
+        IReadOnlyDictionary<long, InventoryAllocation> allocationsById,
+        CancellationToken ct)
+    {
+        if (draft.Lines.Count == 0)
+            return null;
+
+        var pickListNumber = await DbContext.Database
+            .SqlQuery<string>($"""
+                SELECT GeneratePicklistNumberWH({context.WarehouseId}) AS "Value"
+            """)
+            .FirstAsync(ct);
+
+        var firstLine = draft.Lines[0];
+        var pickList = new PickListEntity
+        {
+            PickListUuid = Guid.NewGuid(),
+            PickListNumber = pickListNumber,
+            WarehouseId = context.WarehouseId,
+            //StorageTypeId = draft.StorageTypeId,
+            DropLocationId = draft.DropLocationId,
+            Priority = draft.Priority,
+            Status = nameof(PickListStatus.PENDING),
+            IsActive = true,
+            IsDeleted = false,
+            CreatedDate = context.Now,
+            CreatedBy = "picklist-generator"
+        };
+
+        foreach (var itemGroup in draft.Lines.GroupBy(l => l.OrderItem.Id))
+        {
+            var firstItemLine = itemGroup.First();
+            var pickListItem = new PickListItem
+            {
+                PickListItemUuid = Guid.NewGuid(),
+                SkuId = firstItemLine.SkuId,
+                OrderItemId = firstItemLine.OrderItem.Id,
+                RequestedQty = firstItemLine.RequestedQty,
+                AllocatedQty = itemGroup.Sum(l => l.AllocatedQty),
+                PickedQty = 0m,
+                Uom = firstItemLine.OrderItem.Unit,
+                Status = firstItemLine.ItemStatus ?? PickListItemStatus.INVENTORY_ASSIGNED.ToString(),
+                IsActive = true,
+                IsDeleted = false,
+                CreatedDate = context.Now
+            };
+
+            var sequence = 1;
+            foreach (var line in itemGroup)
+            {
+                if (!allocationsById.TryGetValue(line.InventoryAllocationId, out var allocation))
+                    continue;
+
+                if (allocation.PickListItem == null)
+                {
+                    // First chunk assigned to a picklist: update original allocation
+                    allocation.PickListItem = pickListItem;
+                    allocation.AllocatedQty = (int)line.AllocatedQty;
+                    allocation.Sequence = sequence++;
+                    allocation.ModifiedDate = context.Now;
+                    pickListItem.InventoryAllocations.Add(allocation);
+
+                    var reservation = allocation.BinInventoryReservations.FirstOrDefault();
+                    if (reservation != null)
+                    {
+                        reservation.ReservedQty = (int)line.AllocatedQty;
+                        reservation.PickedQty = (int)line.AllocatedQty;
+                        reservation.UpdatedAt = context.Now;
+                    }
+                }
+                else
+                {
+                    // Split chunk: create a new InventoryAllocation and BinInventoryReservation row
+                    var splitAllocation = new InventoryAllocation
+                    {
+                        OrderItemId = allocation.OrderItemId,
+                        FromBin = allocation.FromBin,
+                        LocationBatchId = allocation.LocationBatchId,
+                        BatchId = allocation.BatchId,
+                        AllocatedQty = (int)line.AllocatedQty,
+                        InventoryStockId = allocation.InventoryStockId,
+                        StrategyUsed = allocation.StrategyUsed,
+                        Sequence = sequence++,
+                        IsActive = true,
+                        IsDeleted = false,
+                        CreatedDate = context.Now,
+                        IsPickable = allocation.IsPickable,
+                        PickListItem = pickListItem
+                    };
+                    DbContext.InventoryAllocations.Add(splitAllocation);
+                    pickListItem.InventoryAllocations.Add(splitAllocation);
+
+                    var originalRes = allocation.BinInventoryReservations.FirstOrDefault();
+                    if (originalRes != null)
+                    {
+                        var splitReservation = new BinInventoryReservation
+                        {
+                            InventoryAllocation = splitAllocation,
+                            LocationInventoryBatchId = originalRes.LocationInventoryBatchId,
+                            Status = nameof(InventoryStatus.RESERVED),
+                            BinId = originalRes.BinId,
+                            ReservedQty = (int)line.AllocatedQty,
+                            PickedQty = (int)line.AllocatedQty,
+                            Skuid = originalRes.Skuid,
+                            OrderItemId = originalRes.OrderItemId,
+                            CreatedAt = context.Now,
+                            IsSold = false
+                        };
+                        DbContext.BinInventoryReservations.Add(splitReservation);
+                    }
+                }
+            }
+
+            pickList.PickListItems.Add(pickListItem);
+        }
+
+        DbContext.PickLists.Add(pickList);
+        context.PickLists.Add(pickList);
+        context.Counters.PickListsCreated++;
+        return pickList;
     }
 
     private static List<PickListDraft> BuildPickListDrafts(IReadOnlyList<PickListAllocationLineDraft> sortedLines, int maxUniqueSkus)
