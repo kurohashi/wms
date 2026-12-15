@@ -3,6 +3,7 @@ using Wms.Domain.Entities;
 using Wms.Domain.Enums;
 using Wms.Persistence.DbContexts;
 using Wms.PickList.Application.Dto;
+using Wms.PickList.Application.Services.Allocation;
 
 namespace Wms.PickList.Application.Services;
 
@@ -10,6 +11,7 @@ namespace Wms.PickList.Application.Services;
 /// Allocates pickable bin stock (FEFO) to order items, persists InventoryAllocation rows,
 /// and increments LocationInventoryBatch.HoldQuantity for each allocated quantity.
 /// Warehouse-level inventory is already deducted at order placement.
+/// Which bins and batches are taken is decided by <see cref="CombineBinAllocationPlanner"/> (DEMO-3).
 /// </summary>
 public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
 {
@@ -19,7 +21,8 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
         DateOnly? BatchExpiry,
         bool IsPickable,
         decimal AvailableQty,
-        decimal AvailableQtyForNewOrders);
+        decimal AvailableQtyForNewOrders,
+        decimal Velocity);
 
     public Task<AllocateOrderInventoryResult> AllocateAsync(long orderId, CancellationToken ct = default) =>
         AllocateAsync(orderId, allowClusterBins: false, ct);
@@ -77,7 +80,11 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
                 row => row.LocationBatch.Id,
                 row => row.AvailableQty);
 
+        var bulkPickBySku = await LoadBulkPickBySkuAsync(skuIds, ct);
+        var storageTypeByBinId = await LoadStorageTypeByBinIdAsync(binStockBySku, ct);
+
         var nowUtc = DateTime.UtcNow;
+        var today = DateOnly.FromDateTime(nowUtc);
         var allocationsCreated = 0;
         var sequenceByOrderItem = new Dictionary<long, int>();
         var processedOrderItemIds = new HashSet<long>();
@@ -90,20 +97,20 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
             if (!binStockBySku.TryGetValue(orderItem.Sku, out var binStockRows) || binStockRows.Count == 0)
                 continue;
 
-            var remaining = (decimal)orderItem.TotalItemQuantity;
+            // DEMO-3: the Combine Bin Allocation engine chooses the bins and batches; this loop only writes them.
+            var plan = PlanItem(
+                binStockRows,
+                (decimal)orderItem.TotalItemQuantity,
+                bulkPickBySku.TryGetValue(orderItem.Sku, out var isBulkPick) && isBulkPick,
+                storageTypeByBinId,
+                remainingByBatchId,
+                today);
 
-            foreach (var stockRow in binStockRows)
+            foreach (var line in plan.Lines)
             {
-                if (remaining <= 0)
-                    break;
-
+                var stockRow = binStockRows.First(row => row.LocationBatch.Id == line.RowKey);
                 var locationBatchId = stockRow.LocationBatch.Id;
-                if (!remainingByBatchId.TryGetValue(locationBatchId, out var available) || available <= 0)
-                    continue;
-
-                var take = Math.Min(available, remaining);
-                if (take <= 0)
-                    continue;
+                var take = (int)line.Qty;
 
                 if (!sequenceByOrderItem.TryGetValue(orderItem.Id, out var sequence))
                     sequence = 1;
@@ -114,7 +121,7 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
                     FromBin = stockRow.BinId,
                     LocationBatchId = locationBatchId,
                     BatchId = stockRow.LocationBatch.BatchId,
-                    AllocatedQty = (int)take,
+                    AllocatedQty = take,
                     InventoryStockId = 0,
                     StrategyUsed = nameof(PickStrategy.FEFO),
                     Sequence = sequence,
@@ -127,7 +134,6 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
 
                 sequenceByOrderItem[orderItem.Id] = sequence + 1;
                 //AddLocationBatchHoldQty(stockRow.LocationBatch, take, nowUtc);
-                remainingByBatchId[locationBatchId] = available - take;
 
                 //add in new table BinInventoryReservation
                 var binReservations = new BinInventoryReservation()
@@ -136,8 +142,8 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
                     LocationInventoryBatchId = locationBatchId,
                     Status = nameof(InventoryStatus.RESERVED),
                     BinId = stockRow.BinId,
-                    ReservedQty = (int)take,
-                    PickedQty = (int)take,
+                    ReservedQty = take,
+                    PickedQty = take,
                     Skuid = orderItem.Sku,
                     OrderItemId = orderItem.Id,
                     CreatedAt = nowUtc,
@@ -146,7 +152,6 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
                 await dbContext.BinInventoryReservations.AddAsync(binReservations, ct);
 
                 allocationsCreated++;
-                remaining -= take;
             }
         }
 
@@ -261,7 +266,11 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
                 row => row.LocationBatch.Id,
                 row => row.AvailableQty);
 
+        var bulkPickBySku = await LoadBulkPickBySkuAsync(skuIds, ct);
+        var storageTypeByBinId = await LoadStorageTypeByBinIdAsync(binStockBySku, ct);
+
         var nowUtc = DateTime.UtcNow;
+        var today = DateOnly.FromDateTime(nowUtc);
         var allocationsCreated = 0;
         var sequenceByOrderItem = await dbContext.InventoryAllocations
             .Where(a => a.OrderItemId != null
@@ -302,19 +311,20 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
             if (!sequenceByOrderItem.TryGetValue(orderItem.Id, out var sequence))
                 sequence = 1;
 
-            foreach (var stockRow in binStockRows)
+            // DEMO-3: the Combine Bin Allocation engine chooses the bins and batches; this loop only writes them.
+            var plan = PlanItem(
+                binStockRows,
+                remaining,
+                bulkPickBySku.TryGetValue(orderItem.Sku, out var isBulkPick) && isBulkPick,
+                storageTypeByBinId,
+                remainingByBatchId,
+                today);
+
+            foreach (var line in plan.Lines)
             {
-                if (remaining <= 0)
-                    break;
-
+                var stockRow = binStockRows.First(row => row.LocationBatch.Id == line.RowKey);
                 var locationBatchId = stockRow.LocationBatch.Id;
-                if (!remainingByBatchId.TryGetValue(locationBatchId, out var available) || available <= 0)
-                    continue;
-
-
-                var take = Math.Min(available, remaining);
-                if (take <= 0)
-                    continue;
+                var take = (int)line.Qty;
 
                 var inventory = new InventoryAllocation
                 {
@@ -322,7 +332,7 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
                     FromBin = stockRow.BinId,
                     LocationBatchId = locationBatchId,
                     BatchId = stockRow.LocationBatch.BatchId,
-                    AllocatedQty = (int)take,
+                    AllocatedQty = take,
                     InventoryStockId = 0,
                     StrategyUsed = nameof(PickStrategy.FEFO),
                     Sequence = sequence,
@@ -336,10 +346,8 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
 
                 sequence++;
                 sequenceByOrderItem[orderItem.Id] = sequence;
-                remainingByBatchId[locationBatchId] = available - take;
 
                 allocationsCreated++;
-                remaining -= take;
 
                 // Add in table BinInventoryReservation
                 var binReservation = new BinInventoryReservation
@@ -348,8 +356,8 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
                     LocationInventoryBatchId = locationBatchId,
                     Status = nameof(InventoryStatus.RESERVED),
                     BinId = stockRow.BinId,
-                    ReservedQty = (int)take,
-                    PickedQty = (int)take,
+                    ReservedQty = take,
+                    PickedQty = take,
                     Skuid = orderItem.Sku,
                     OrderItemId = orderItem.Id,
                     CreatedAt = nowUtc,
@@ -363,6 +371,89 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
             await dbContext.SaveChangesAsync(ct);
 
         return allocationsCreated;
+    }
+
+    /// <summary>
+    /// DEMO-3: plans one order item with <see cref="CombineBinAllocationPlanner"/> (PRD "Combine Bin Allocation
+    /// Strategy", section 4). Every stock row of the SKU becomes a candidate holding what earlier order items in this
+    /// call left of it, floored to whole units because allocations are stored as whole units. The rule set comes from
+    /// Product.IsBulkPick and the storage type of the SKU's bins (BA-03). The planned qty is then taken out of
+    /// <paramref name="remainingByBatchId"/>, so the next order item cannot plan the same stock.
+    /// </summary>
+    private static PlanResult PlanItem(
+        IReadOnlyList<BinStockRow> skuRows,
+        decimal requiredQty,
+        bool isBulkPick,
+        IReadOnlyDictionary<long, Guid?> storageTypeByBinId,
+        Dictionary<long, decimal> remainingByBatchId,
+        DateOnly today)
+    {
+        var candidates = skuRows
+            .DistinctBy(row => row.LocationBatch.Id)
+            .Select(row => new CandidateBin(
+                RowKey: row.LocationBatch.Id,
+                BinId: row.BinId,
+                BatchId: row.LocationBatch.BatchId ?? 0,
+                BatchExpiry: row.BatchExpiry,
+                AvailableQty: remainingByBatchId.TryGetValue(row.LocationBatch.Id, out var available) ? decimal.Floor(available) : 0m,
+                IsPickingBin: row.IsPickable,
+                Velocity: row.Velocity,
+                StorageTypeId: storageTypeByBinId.TryGetValue(row.BinId, out var storageTypeId) ? storageTypeId : null))
+            .ToList();
+
+        var ruleSet = CombineBinAllocationPlanner.SelectRuleSet(
+            isBulkPick,
+            CombineBinAllocationPlanner.IsFrozenOrFresh(candidates));
+
+        var plan = CombineBinAllocationPlanner.Plan(
+            new PlanRequest(decimal.Floor(requiredQty), ruleSet, candidates, today));
+
+        foreach (var line in plan.Lines)
+            remainingByBatchId[line.RowKey] -= line.Qty;
+
+        return plan;
+    }
+
+    /// <summary>
+    /// BA-03: Product.IsBulkPick per SKU, read the same way as Step1LoadExistingAllocations.
+    /// A SKU without a product row is not a bulk pick.
+    /// </summary>
+    private async Task<Dictionary<long, bool>> LoadBulkPickBySkuAsync(List<long> skuIds, CancellationToken ct)
+    {
+        var products = await dbContext.Products
+            .AsNoTracking()
+            .Where(p => skuIds.Contains(p.Sku))
+            .Select(p => new { p.Sku, p.IsBulkPick })
+            .ToListAsync(ct);
+
+        var bulkPickMap = new Dictionary<long, bool>();
+        foreach (var p in products)
+        {
+            if (p.Sku > 0)
+                bulkPickMap[p.Sku] = p.IsBulkPick;
+        }
+
+        return bulkPickMap;
+    }
+
+    /// <summary>
+    /// BA-03 / Q7: Bin.StorageTypeUuid (Chiller/Freezer, as Step3SelectDropZone reads it) of every candidate bin.
+    /// </summary>
+    private async Task<Dictionary<long, Guid?>> LoadStorageTypeByBinIdAsync(
+        Dictionary<long, List<BinStockRow>> binStockBySku,
+        CancellationToken ct)
+    {
+        var binIds = binStockBySku.Values
+            .SelectMany(rows => rows)
+            .Select(row => row.BinId)
+            .Distinct()
+            .ToList();
+
+        return await dbContext.Bins
+            .AsNoTracking()
+            .Where(b => binIds.Contains(b.Id))
+            .Select(b => new { b.Id, b.StorageTypeUuid })
+            .ToDictionaryAsync(b => (long)b.Id, b => (Guid?)b.StorageTypeUuid, ct);
     }
 
     private static void AddLocationBatchHoldQty(
@@ -433,6 +524,13 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
 
         if (binStockDetails.Count == 0)
             return [];
+
+        // DEMO-3 velocity (Q4): LifeTimeSoldQty summed over the function's rows for the SKU and bin; missing is 0.
+        var velocityBySkuBin = binStockDetails
+            .GroupBy(d => (d.SkuId, d.BinId))
+            .ToDictionary(
+                g => g.Key,
+                g => g.Sum(d => (decimal)d.LifeTimeSoldQty));
 
         var availableBinDetails = binStockDetails
             .Where(b => b.AvailableQtyForNewOrders > 0)
@@ -528,7 +626,8 @@ public sealed class OrderInventoryAllocationService(WmsDbContextWrite dbContext)
                         l.Batch?.ExpiryDate,
                         l.Location!.IsPickable,
                         batchAvailable,
-                        binAvailableForNewOrders
+                        binAvailableForNewOrders,
+                        velocityBySkuBin.TryGetValue((skuId, binId), out var velocity) ? velocity : 0m
                     ));
                 }
             }
