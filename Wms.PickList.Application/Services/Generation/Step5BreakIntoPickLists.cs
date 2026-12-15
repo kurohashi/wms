@@ -10,21 +10,6 @@ using Task = System.Threading.Tasks.Task;
 namespace Wms.PickList.Application.Services.Generation;
 
 /// <summary>
-/// The fields of an allocation line that decide whether Step 5 starts a new pick list.
-/// <see cref="BinId"/> is the From location; in Cluster to Route mode (DEMO-5) it is the cluster bin.
-/// </summary>
-internal readonly record struct PickListSplitKey(
-    long? DropLocationId,
-    Guid? StorageTypeId,
-    int Priority,
-    long? SkillId,
-    bool IsFromClusterBin,
-    long BinId);
-
-/// <summary>DEMO-5 (CR-04): one drop-off point of a Cluster to Route pick list and the quantity dropped there.</summary>
-internal sealed record DropOffPoint(long? DropLocationId, decimal Quantity);
-
-/// <summary>
 /// Step 5: Break sorted allocation lines into pick lists and link existing InventoryAllocation rows to PickListItems.
 /// </summary>
 internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
@@ -212,7 +197,7 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
                 .ToListAsync(ct))
             .ToHashSet();
 
-        foreach (var orderId in orderIds.Where(id => !routedOrderIds.Contains(id)))
+        foreach (var orderId in ClusterToRouteRules.OrdersWithoutRoute(orderIds, routedOrderIds))
             context.OrdersWithoutRoute.Add(orderId);
 
         var routeLines = context.AllocationLines
@@ -624,35 +609,14 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
     /// From bin, storage type, skill or cluster flag does.</para>
     /// MaxUniqueSkus and weight limits are applied separately by <see cref="BuildPickListDrafts"/> in both modes.
     /// </summary>
-    internal static bool ShouldStartNewPickList(PickListSplitKey? previous, PickListSplitKey current, bool isClusterToRoute)
-    {
-        if (previous is not { } prev)
-            return true;
-
-        if (isClusterToRoute)
-        {
-            // DropLocationId and Priority are deliberately not compared: one pick list, several drop-off points.
-            return prev.BinId != current.BinId
-                   || prev.StorageTypeId != current.StorageTypeId
-                   || prev.SkillId != current.SkillId
-                   || prev.IsFromClusterBin != current.IsFromClusterBin;
-        }
-
-        return prev.DropLocationId != current.DropLocationId
-               || prev.StorageTypeId != current.StorageTypeId
-               || prev.Priority != current.Priority
-               || prev.SkillId != current.SkillId
-               || prev.IsFromClusterBin != current.IsFromClusterBin;
-    }
+    internal static bool ShouldStartNewPickList(PickListSplitKey? previous, PickListSplitKey current, bool isClusterToRoute) =>
+        ClusterToRouteRules.ShouldStartNewPickList(previous, current, isClusterToRoute);
 
     /// <summary>
     /// DEMO-5 (CR-04 / AC-24): the drop-off points of one pick list, with the quantity for each, in first-seen order.
     /// </summary>
     internal static IReadOnlyList<DropOffPoint> SummarizeDropOffPoints(IEnumerable<(long? DropLocationId, decimal Quantity)> lines) =>
-        lines
-            .GroupBy(l => l.DropLocationId)
-            .Select(g => new DropOffPoint(g.Key, g.Sum(l => l.Quantity)))
-            .ToList();
+        ClusterToRouteRules.SummarizeDropOffPoints(lines);
 
     private static PickListSplitKey SplitKeyOf(PickListAllocationLineDraft line) => new(
         line.DropLocationId,

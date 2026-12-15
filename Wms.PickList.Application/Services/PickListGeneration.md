@@ -123,6 +123,7 @@ Used for: quick auto-generation, route batch, cluster batch, manual single order
 - Step 5 checks `RouteOrders` and records orders with no active route in `OrdersWithoutRoute`. They do not block the run (CR-02). They are returned on `PickListGenerationRunResult.OrdersWithoutRoute` and logged as a warning.
 - Step 5 only uses cluster-bin lines of route orders. When a cluster bin holds less of a SKU than the orders need, `ClusterShortageAllotter` allots it by priority, then order creation time, earliest first (CR-05). Unmet quantities go to `ClusterShortfalls`.
 - Step 5 builds one pick list per cluster bin (From) with several route drop-off points (CR-03/CR-04, `ShouldStartNewPickList`). `MaxUniqueSkus` and weight limits still split it. The drop-off points are kept in `ClusterToRouteDropOffPoints`, and every pick list is stamped `PickListTypeEnum.ClusterToRoute`.
+- The split rule, the drop-off summary and the CR-02 no-route check are pure (`ClusterToRouteRules`, next to `ClusterShortageAllotter`), so `Wms.PickList.Allocation.Tests` unit tests them (`Step5SplitRuleTests`, `ClusterShortageAllotterTests`).
 - `OrderInventoryAllocationService.AllocateAsync` passes `allowClusterBins` when the switch is on, so a route order may take cluster-bin stock. Routable bins stay excluded.
 
 ### `GenerateShortPickAsync(order, shortPickItems)` — short-pick regeneration
