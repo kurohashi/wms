@@ -54,7 +54,10 @@ public sealed class PickListGenerationService(
             BinAllocationMode = options.BinAllocationMode,
             CombineAcrossOrders = options.CombineAcrossOrders,
             ClusterCapacity = options.ClusterCapacity,
-            IsClusterToRoute = options.CombineBinAllocation
+            IsClusterToRoute = options.CombineBinAllocation,
+            // DEMO-6: Cluster to Route wins when both switches are on.
+            IsBinToRoute = options.BinToRoute && !options.CombineBinAllocation,
+            EnableFrozenClusterPicking = options.BinToRoute && !options.CombineBinAllocation && options.FrozenClusterPicking
         };
 
         await _pipeline.ExecuteAsync(context, ct);

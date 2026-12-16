@@ -36,7 +36,11 @@ internal sealed class Step4SortAllocationLines(WmsDbContextWrite dbContext)
                     SkillId = binAlloc.SkillId,
                     SkillCapacity = binAlloc.SkillCapacity,
                     BinSequence = binAlloc.BinSequence,
-                    ItemStatus = draft.Status
+                    ItemStatus = draft.Status,
+                    // DEMO-6: Bin to Cluster eligibility and the Bin to Route (route, zone) split read these.
+                    IsBulkPick = draft.IsBulkPick,
+                    ZoneId = binAlloc.ZoneId,
+                    ZoneCode = binAlloc.ZoneCode
                 });
             }
         }

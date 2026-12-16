@@ -35,6 +35,18 @@ public sealed class PickListGenerationOptions
     /// False (default) keeps the existing behaviour. Ignored when <see cref="CombineAcrossOrders"/> is true.
     /// </summary>
     public bool CombineBinAllocation { get; init; }
+
+    /// <summary>
+    /// DEMO-6: Combine Bin Allocation, Bin to Route (PRD 5.3). One PickingToRoute pick list per route and zone from the
+    /// remaining unlinked allocations, no weight split. False (default) keeps the existing behaviour. Ignored when
+    /// <see cref="CombineAcrossOrders"/> or <see cref="CombineBinAllocation"/> is true (Cluster to Route wins).
+    /// </summary>
+    public bool BinToRoute { get; init; }
+
+    /// <summary>
+    /// DEMO-6 (BR-04): with <see cref="BinToRoute"/>, frozen lines go to one PickingToFrozenCluster pick list per zone.
+    /// </summary>
+    public bool FrozenClusterPicking { get; init; }
 }
 
 /// <param name="Result">Counters of the run.</param>

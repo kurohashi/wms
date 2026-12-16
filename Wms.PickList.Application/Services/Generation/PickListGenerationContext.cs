@@ -82,6 +82,27 @@ internal sealed class PickListGenerationContext
     public Dictionary<Guid, IReadOnlyList<DropOffPoint>> ClusterToRouteDropOffPoints { get; } = [];
 
     /// <summary>
+    /// DEMO-6: Combine Bin Allocation, Bin to Route. When true, Step 3 keeps every line of a routed order (no cluster-bin
+    /// clearing) and Step 5 builds one PickingToRoute pick list per (RouteId, ZoneId), with no weight split (BR-02).
+    /// </summary>
+    public bool IsBinToRoute { get; init; }
+
+    /// <summary>
+    /// DEMO-6 (BR-04): in a Bin to Route run, frozen lines go to one PickingToFrozenCluster pick list per zone.
+    /// </summary>
+    public bool EnableFrozenClusterPicking { get; init; }
+
+    /// <summary>
+    /// DEMO-6: OrderId → active RouteId (Step 3 output). Orders without a route are absent.
+    /// </summary>
+    public IReadOnlyDictionary<long, int> OrderRouteByOrderId { get; set; } = new Dictionary<long, int>();
+
+    /// <summary>
+    /// DEMO-6 (BR-04): ZoneId → frozen cluster bin id (Step 3 output, only filled when frozen cluster picking is on).
+    /// </summary>
+    public IReadOnlyDictionary<long, long> FrozenClusterBinByZoneId { get; set; } = new Dictionary<long, long>();
+
+    /// <summary>
     /// In-memory order item allocations loaded from persisted InventoryAllocation rows (Step 1 output).
     /// </summary>
     public List<OrderItemAllocationDraft> OrderItemDrafts { get; } = [];

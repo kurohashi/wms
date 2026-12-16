@@ -123,7 +123,10 @@ internal sealed class Step1LoadExistingAllocations(WmsDbContextWrite dbContext, 
                     StorageTypeId = pickBin?.StorageTypeUuid,
                     SkillId = skill.SkillId == 0 ? null : skill.SkillId,
                     SkillCapacity = skill.Capacity,
-                    BinSequence = pickBin?.Sequence
+                    BinSequence = pickBin?.Sequence,
+                    // DEMO-6: the zone the Bin to Route run splits on (FromBinNavigation.Aisle.Zone is included above).
+                    ZoneId = (long?)pickBin?.Aisle?.Zone?.Id,
+                    ZoneCode = pickBin?.Aisle?.Zone?.Code
                 });
             }
 
