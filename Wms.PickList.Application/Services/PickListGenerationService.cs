@@ -19,7 +19,8 @@ public sealed class PickListGenerationService(
     OrderInventoryAllocationService allocationService,
     IOptions<PickListSettings>? settings = null,
     IFcmNotificationService? fcmService = null,
-    ILogger<Work.Application.Tasks.Comand.AddTaskCommand.Handler>? taskLogger = null)
+    ILogger<Work.Application.Tasks.Comand.AddTaskCommand.Handler>? taskLogger = null,
+    ILogger<PickListGenerationService>? logger = null)
 {
     private readonly PickListGenerationStepBase _pipeline = BuildPipeline(dbContext, allocationService);
     private readonly Step6AssignWorker _assignWorkerStep = new(dbContext, currentUser, fcmService, taskLogger);
@@ -52,7 +53,8 @@ public sealed class PickListGenerationService(
             MaxUniqueSkus = _maxUniqueSkus,
             BinAllocationMode = options.BinAllocationMode,
             CombineAcrossOrders = options.CombineAcrossOrders,
-            ClusterCapacity = options.ClusterCapacity
+            ClusterCapacity = options.ClusterCapacity,
+            IsClusterToRoute = options.CombineBinAllocation
         };
 
         await _pipeline.ExecuteAsync(context, ct);
@@ -62,7 +64,38 @@ public sealed class PickListGenerationService(
 
         await AssignWorkersAsync(context, ct);
 
-        return new PickListGenerationRunResult(counters.ToResult(), context.WorkerIndex);
+        LogClusterToRouteNudges(context);
+
+        return new PickListGenerationRunResult(
+            counters.ToResult(),
+            context.WorkerIndex,
+            context.OrdersWithoutRoute.OrderBy(id => id).ToList(),
+            context.ClusterShortfalls.ToList());
+    }
+
+    /// <summary>
+    /// DEMO-5: CR-02 nudge (orders without a route; never blocks) and CR-05 shortfalls, as warnings.
+    /// </summary>
+    private void LogClusterToRouteNudges(PickListGenerationContext context)
+    {
+        if (!context.IsClusterToRoute || logger is null)
+            return;
+
+        if (context.OrdersWithoutRoute.Count > 0)
+        {
+            logger.LogWarning(
+                "Cluster to Route: {Count} order(s) in the pickwave have no route and got no ClusterToRoute pick list. OrderIds: {OrderIds}.",
+                context.OrdersWithoutRoute.Count,
+                string.Join(",", context.OrdersWithoutRoute.OrderBy(id => id)));
+        }
+
+        if (context.ClusterShortfalls.Count > 0)
+        {
+            logger.LogWarning(
+                "Cluster to Route: cluster-bin stock was short for {Count} order item(s); total short quantity {ShortQty}.",
+                context.ClusterShortfalls.Count,
+                context.ClusterShortfalls.Sum(s => s.ShortQuantity));
+        }
     }
 
     public async Task<GenerateShortPickListsResult> GenerateShortPickAsync(

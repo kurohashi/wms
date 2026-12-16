@@ -61,6 +61,27 @@ internal sealed class PickListGenerationContext
     public HashSet<long> OrdersWithExcludedLines { get; } = [];
 
     /// <summary>
+    /// DEMO-5: Combine Bin Allocation, Cluster to Route. When true, Step 5 builds ClusterToRoute pick lists from
+    /// cluster-bin lines of route orders: one per cluster bin, several drop-off points, shortage allotted by priority.
+    /// </summary>
+    public bool IsClusterToRoute { get; init; }
+
+    /// <summary>
+    /// DEMO-5 (CR-02): orders in a Cluster to Route run with no active route (Step 3 output). Nudge only, never blocks.
+    /// </summary>
+    public HashSet<long> OrdersWithoutRoute { get; } = [];
+
+    /// <summary>
+    /// DEMO-5 (CR-05): order item quantities left unmet when cluster-bin stock was allotted (Step 5 output).
+    /// </summary>
+    public List<ClusterShortfall> ClusterShortfalls { get; } = [];
+
+    /// <summary>
+    /// DEMO-5 (CR-04): the drop-off points (route drop location + quantity) of each ClusterToRoute pick list.
+    /// </summary>
+    public Dictionary<Guid, IReadOnlyList<DropOffPoint>> ClusterToRouteDropOffPoints { get; } = [];
+
+    /// <summary>
     /// In-memory order item allocations loaded from persisted InventoryAllocation rows (Step 1 output).
     /// </summary>
     public List<OrderItemAllocationDraft> OrderItemDrafts { get; } = [];
