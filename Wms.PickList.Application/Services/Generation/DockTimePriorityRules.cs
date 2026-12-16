@@ -1,9 +1,17 @@
+using Wms.PickList.Application.Enums;
+
 namespace Wms.PickList.Application.Services.Generation;
 
 /// <summary>
 /// DEMO-7: the dock and dispatch times of one route. Either may be unknown (null).
 /// </summary>
 public sealed record RouteTimes(DateTime? DockTime, DateTime? DispatchTime);
+
+/// <summary>
+/// DEMO-7: one item of a pick list as the dock-time rules see it: its SKU, its order and that order's delivery slot
+/// end time (WmsOrder.DeliveryDateTime).
+/// </summary>
+public sealed record DockTimeLine(long SkuId, long OrderId, DateTime? DeliverySlotEnd);
 
 /// <summary>
 /// DEMO-7 (PRD "Combine Bin Allocation" section 6): pure dock-time priority rules for the three Combine Bin pick list
@@ -102,6 +110,49 @@ public static class DockTimePriorityRules
             ranks[i] = times[i] is { } time ? rankByTicks[Normalize(time)] : nullRank;
 
         return ranks;
+    }
+
+    /// <summary>
+    /// The pick list types that get a dock-time rank: Bin to Cluster (PickingToCluster), Cluster to Route
+    /// (ClusterToRoute) and Bin to Route (PickingToRoute). Every other type keeps the priority Step 5 gave it.
+    /// </summary>
+    public static bool IsDockTimeType(PickListTypeEnum? type) =>
+        type is PickListTypeEnum.PickingToCluster or PickListTypeEnum.ClusterToRoute or PickListTypeEnum.PickingToRoute;
+
+    /// <summary>
+    /// The dock time of one pick list. Each order's time is PR-03: its route's dock time, else that route's dispatch
+    /// time, else the order's delivery slot end (an order with no route, or a route the provider does not know, uses
+    /// the slot end). Then, by type: PR-02 (Bin to Cluster), PR-04 (Cluster to Route) or PR-05 (Bin to Route).
+    /// Returns null for other types, for a pick list with no lines, or when no time is known at all.
+    /// </summary>
+    public static DateTime? ForPickList(
+        PickListTypeEnum? type,
+        IReadOnlyCollection<DockTimeLine> lines,
+        IReadOnlyDictionary<long, int> routeByOrderId,
+        IReadOnlyDictionary<int, RouteTimes> routeTimes)
+    {
+        if (lines.Count == 0 || !IsDockTimeType(type))
+            return null;
+
+        RouteTimes? RouteOf(long orderId) =>
+            routeByOrderId.TryGetValue(orderId, out var routeId) && routeTimes.TryGetValue(routeId, out var times)
+                ? times
+                : null;
+
+        DateTime? OrderTime(DockTimeLine line) => ResolveEffectiveTime(RouteOf(line.OrderId), line.DeliverySlotEnd);
+
+        switch (type)
+        {
+            case PickListTypeEnum.PickingToCluster:
+                return ForBinToCluster(SkuTimes(lines.Select(l => (l.SkuId, OrderTime(l)))).Values);
+
+            case PickListTypeEnum.ClusterToRoute:
+                return ForClusterToRoute(lines.Select(OrderTime));
+
+            default: // PickListTypeEnum.PickingToRoute: every order on it shares one route (one pick list per route+zone).
+                var routed = lines.FirstOrDefault(l => RouteOf(l.OrderId) is not null);
+                return ForBinToRoute(routed is null ? null : RouteOf(routed.OrderId), Earliest(lines.Select(l => l.DeliverySlotEnd)));
+        }
     }
 
     private static long Normalize(DateTime time) =>

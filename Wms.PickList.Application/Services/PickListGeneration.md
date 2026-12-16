@@ -347,7 +347,8 @@ For normal generation (not short-pick): sets `order.IsPicklistCreated = true` wh
 Chained after Step 5 only when `PickListSettings.EnableDockTimePriority` is true (default false). For Combine Bin runs
 (not short-pick or sort-item runs) it overwrites `PickList.Priority` of every `PickingToCluster`, `ClusterToRoute` and
 `PickingToRoute` pick list with a dense earliest-first rank (1 = earliest, no time = last). It never changes splitting
-or the number of pick lists. Rules are pure in `DockTimePriorityRules` (tested in `DockTimePriorityRulesTests.cs`):
+or the number of pick lists. Rules are pure in `DockTimePriorityRules` (`ForPickList` composes them per pick list;
+tested in `DockTimePriorityRulesTests.cs` and `DockTimePickListTests.cs`):
 
 | Rule | Pick list time |
 |------|----------------|
@@ -374,7 +375,8 @@ so until the domain owners register a real provider every time falls through to 
      DEMO-7 AS-01, when `PickListSettings.EnableSeparatePickersPerType` is on and the pick list's type has a pool in
      `PickersByPickListType` (PickListTypeEnum name → Worker ids) — round robin within that pool only, with a
      per-type index (`WorkerIndexByPickListType`). A pool with no assignable worker leaves the pick list unassigned.
-   - No worker selected → return without creating a task (pick list stays `PENDING`, unassigned)
+   - No worker selected → the PICK task is still created unassigned (as before); return before
+     `pickList.AssignedWorkerId` (fixes the former NullReferenceException), pick list stays `PENDING`
    - Set `pickList.AssignedWorkerId`
    - Save per pick list
 

@@ -89,11 +89,6 @@ internal sealed class Step6AssignWorker(
             ref sharedIndex);
         context.WorkerIndex = sharedIndex;
 
-        // No assignable worker (none loaded, or the type's pool has none available): leave the pick list PENDING and
-        // unassigned for a later assignment pass. This also fixes the NullReferenceException on worker.Id below.
-        if (worker is null)
-            return;
-
         var dto = new Work.Application.Tasks.Dto.AddTaskDto
         {
             TaskName = $"Pick-{pickList.PickListNumber}",
@@ -102,11 +97,16 @@ internal sealed class Step6AssignWorker(
             ReferenceId = pickList.PickListUuid,
             ReferenceName = PickListReferenceName,
             OrderRef = pickList.PickListNumber,
-            WorkerUuidList = [worker.WorkerUuid]
+            WorkerUuidList = worker is null ? [] : [worker.WorkerUuid]
         };
 
         var addTaskHandler = new Work.Application.Tasks.Comand.AddTaskCommand.Handler(DbContext, currentUser, fcmService, logger);
         await addTaskHandler.HandleAsync(new Work.Application.Tasks.Comand.AddTaskCommand(dto), ct);
+
+        // No assignable worker (none loaded, or the type's pool has none available): the PICK task stays unassigned, as
+        // before, and the pick list stays PENDING with no worker. Fixes the NullReferenceException on worker.Id below.
+        if (worker is null)
+            return;
 
         pickList.AssignedWorkerId = worker.Id;
         pickList.ModifiedDate = context.Now;

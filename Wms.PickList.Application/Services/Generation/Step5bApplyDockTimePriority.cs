@@ -12,6 +12,7 @@ namespace Wms.PickList.Application.Services.Generation;
 /// never changes how lines were split and never adds pick lists. Only chained when
 /// <c>PickListSettings.EnableDockTimePriority</c> is true. Short-pick and sort-item runs, default (non-Combine) runs and
 /// other pick list types (for example PickingToFrozenCluster) are left untouched. Ranks are per run.
+/// All time rules are in <see cref="DockTimePriorityRules"/> (unit tested); this step only adapts entities to them.
 /// </summary>
 internal sealed class Step5bApplyDockTimePriority(WmsDbContextWrite dbContext, IRouteDockTimeProvider routeDockTimeProvider)
     : PickListGenerationStepBase(dbContext)
@@ -24,7 +25,9 @@ internal sealed class Step5bApplyDockTimePriority(WmsDbContextWrite dbContext, I
         if (!context.CombineAcrossOrders && !context.IsClusterToRoute && !context.IsBinToRoute)
             return;
 
-        var rankable = context.PickLists.Where(p => IsDockTimeType((PickListTypeEnum?)p.PickListType)).ToList();
+        var rankable = context.PickLists
+            .Where(p => DockTimePriorityRules.IsDockTimeType((PickListTypeEnum?)p.PickListType))
+            .ToList();
         if (rankable.Count == 0)
             return;
 
@@ -36,7 +39,11 @@ internal sealed class Step5bApplyDockTimePriority(WmsDbContextWrite dbContext, I
             : await routeDockTimeProvider.GetRouteTimesAsync(routeIds, ct);
 
         var times = rankable
-            .Select(p => PickListTime(context, p, orderByOrderItemId, routeTimes))
+            .Select(p => DockTimePriorityRules.ForPickList(
+                (PickListTypeEnum?)p.PickListType,
+                LinesOf(p, orderByOrderItemId),
+                context.OrderRouteByOrderId,
+                routeTimes))
             .ToList();
 
         var ranks = DockTimePriorityRules.RankEarliestFirst(times);
@@ -47,61 +54,24 @@ internal sealed class Step5bApplyDockTimePriority(WmsDbContextWrite dbContext, I
         }
     }
 
-    private static bool IsDockTimeType(PickListTypeEnum? type) =>
-        type is PickListTypeEnum.PickingToCluster or PickListTypeEnum.ClusterToRoute or PickListTypeEnum.PickingToRoute;
-
-    private static DateTime? PickListTime(
-        PickListGenerationContext context,
+    /// <summary>The (SKU, order, slot end) of each item on the pick list whose order item is known to this run.</summary>
+    private static List<DockTimeLine> LinesOf(
         Wms.Domain.Entities.PickList pickList,
-        IReadOnlyDictionary<long, WmsOrder> orderByOrderItemId,
-        IReadOnlyDictionary<int, RouteTimes> routeTimes)
+        IReadOnlyDictionary<long, WmsOrder> orderByOrderItemId)
     {
-        // (SKU, order) pairs on this pick list.
-        var entries = pickList.PickListItems
-            .Select(i => (OrderItemId: (long?)i.OrderItemId, SkuId: (long?)i.SkuId))
-            .Where(e => e.OrderItemId is not null && orderByOrderItemId.ContainsKey(e.OrderItemId.Value))
-            .Select(e => (Sku: e.SkuId ?? 0L, Order: orderByOrderItemId[e.OrderItemId!.Value]))
-            .ToList();
-
-        if (entries.Count == 0)
-            return null;
-
-        switch ((PickListTypeEnum?)pickList.PickListType)
+        var lines = new List<DockTimeLine>();
+        foreach (var item in pickList.PickListItems)
         {
-            case PickListTypeEnum.PickingToCluster:
-                // PR-02: SKU time = earliest among the routes (orders) it is in; pick list time = earliest SKU time.
-                var skuTimes = DockTimePriorityRules.SkuTimes(entries.Select(e => (e.Sku, OrderTime(context, e.Order, routeTimes))));
-                return DockTimePriorityRules.ForBinToCluster(skuTimes.Values);
+            if ((long?)item.OrderItemId is not long orderItemId || !orderByOrderItemId.TryGetValue(orderItemId, out var order))
+                continue;
 
-            case PickListTypeEnum.ClusterToRoute:
-                // PR-04: earliest among the routes it drops to.
-                return DockTimePriorityRules.ForClusterToRoute(
-                    entries.Select(e => e.Order).Distinct().Select(o => OrderTime(context, o, routeTimes)));
-
-            case PickListTypeEnum.PickingToRoute:
-            {
-                // PR-05: the route's dock time. All orders of a Bin to Route pick list share one route.
-                var order = entries
-                    .Select(e => e.Order)
-                    .OrderBy(o => (DateTime?)o.DeliveryDateTime ?? DateTime.MaxValue)
-                    .First();
-                return DockTimePriorityRules.ForBinToRoute(RouteOf(context, order, routeTimes), (DateTime?)order.DeliveryDateTime);
-            }
-
-            default:
-                return null;
+            lines.Add(new DockTimeLine((long?)item.SkuId ?? 0L, order.Id, (DateTime?)order.DeliveryDateTime));
         }
+
+        return lines;
     }
 
-    /// <summary>PR-03 for one order: its route's dock time, else dispatch time, else its delivery slot end.</summary>
-    private static DateTime? OrderTime(PickListGenerationContext context, WmsOrder order, IReadOnlyDictionary<int, RouteTimes> routeTimes) =>
-        DockTimePriorityRules.ResolveEffectiveTime(RouteOf(context, order, routeTimes), (DateTime?)order.DeliveryDateTime);
-
-    private static RouteTimes? RouteOf(PickListGenerationContext context, WmsOrder order, IReadOnlyDictionary<int, RouteTimes> routeTimes) =>
-        context.OrderRouteByOrderId.TryGetValue(order.Id, out var routeId) && routeTimes.TryGetValue(routeId, out var times)
-            ? times
-            : null;
-
+    /// <summary>OrderItemId → order, from Step 1's drafts and Step 4's lines (a cluster allotment can re-point a line).</summary>
     private static Dictionary<long, WmsOrder> OrderByOrderItemId(PickListGenerationContext context)
     {
         var map = new Dictionary<long, WmsOrder>();
