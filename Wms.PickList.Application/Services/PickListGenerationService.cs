@@ -20,10 +20,12 @@ public sealed class PickListGenerationService(
     IOptions<PickListSettings>? settings = null,
     IFcmNotificationService? fcmService = null,
     ILogger<Work.Application.Tasks.Comand.AddTaskCommand.Handler>? taskLogger = null,
-    ILogger<PickListGenerationService>? logger = null)
+    ILogger<PickListGenerationService>? logger = null,
+    IRouteDockTimeProvider? routeDockTimeProvider = null)
 {
-    private readonly PickListGenerationStepBase _pipeline = BuildPipeline(dbContext, allocationService);
-    private readonly Step6AssignWorker _assignWorkerStep = new(dbContext, currentUser, fcmService, taskLogger);
+    private readonly PickListGenerationStepBase _pipeline = BuildPipeline(
+        dbContext, allocationService, settings?.Value, routeDockTimeProvider ?? new NullRouteDockTimeProvider());
+    private readonly Step6AssignWorker _assignWorkerStep = new(dbContext, currentUser, fcmService, taskLogger, settings?.Value);
     private readonly int _maxUniqueSkus = settings?.Value?.MaxUniqueSkus is > 0 ? settings.Value.MaxUniqueSkus : 30;
 
     public Task<PickListGenerationRunResult> GenerateAsync(
@@ -48,6 +50,7 @@ public sealed class PickListGenerationService(
             Now = now,
             Counters = counters,
             WorkerIndex = options.WorkerIndex,
+            WorkerIndexByPickListType = options.WorkerIndexByPickListType ?? new Dictionary<int, int>(),
             FixedPriority = options.FixedPriority,
             UseRouteOnlyDropZone = options.UseRouteOnlyDropZone,
             MaxUniqueSkus = _maxUniqueSkus,
@@ -209,7 +212,9 @@ public sealed class PickListGenerationService(
 
     private static PickListGenerationStepBase BuildPipeline(
         WmsDbContextWrite dbContext,
-        OrderInventoryAllocationService allocationService)
+        OrderInventoryAllocationService allocationService,
+        PickListSettings? settings,
+        IRouteDockTimeProvider routeDockTimeProvider)
     {
         var step1 = new Step1LoadExistingAllocations(dbContext, allocationService);
         var step1Validate = new Step1ValidateFromBins(dbContext);
@@ -219,6 +224,15 @@ public sealed class PickListGenerationService(
         var step5 = new Step5BreakIntoPickLists(dbContext);
 
         step1.ChainTo(step1Validate).ChainTo(step2).ChainTo(step3).ChainTo(step4).ChainTo(step5);
+
+        // DEMO-7 (PR-01..PR-05): dock-time priority for the Combine Bin pick list types. Off by default, so the
+        // pipeline is unchanged unless the switch is on.
+        if (settings?.EnableDockTimePriority == true)
+        {
+            var step5b = new Step5bApplyDockTimePriority(dbContext, routeDockTimeProvider);
+            step5.ChainTo(step5b);
+        }
+
         return step1;
     }
 }

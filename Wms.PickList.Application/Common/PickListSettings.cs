@@ -31,4 +31,24 @@ public sealed class PickListSettings
     /// is confirmed; while off, frozen lines go onto the route+zone Bin to Route pick list.
     /// </summary>
     public bool EnableFrozenClusterPicking { get; set; }
+
+    /// <summary>
+    /// DEMO-7 (PRD section 6, PR-01..PR-05): dock-time priority for the Combine Bin pick list types (Bin to Cluster,
+    /// Cluster to Route, Bin to Route). When true, Step5bApplyDockTimePriority runs after Step 5 and overwrites those
+    /// pick lists' Priority with an earliest-first dock-time rank (1 = earliest). Off by default.
+    /// </summary>
+    public bool EnableDockTimePriority { get; set; } = false;
+
+    /// <summary>
+    /// DEMO-7 (AS-01): keep separate pickers for each pick list type. Only read with
+    /// <see cref="PickersByPickListType"/>. Off by default (one shared round robin over all PICK workers).
+    /// </summary>
+    public bool EnableSeparatePickersPerType { get; set; } = false;
+
+    /// <summary>
+    /// DEMO-7 (AS-01): PickListTypeEnum name (for example "PickingToCluster", "ClusterToRoute", "PickingToRoute") to the
+    /// Worker ids (Worker.Id as text) that may pick that type. A type with no pool uses the shared round robin; a type
+    /// whose pool has no assignable worker is left unassigned (no fallback). Config only.
+    /// </summary>
+    public Dictionary<string, List<string>> PickersByPickListType { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }

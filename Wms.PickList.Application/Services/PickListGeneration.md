@@ -167,6 +167,7 @@ Step1LoadExistingAllocations
   → Step3SelectDropZone
   → Step4SortAllocationLines
   → Step5BreakIntoPickLists
+  → Step5bApplyDockTimePriority  (DEMO-7, only when PickListSettings.EnableDockTimePriority)
 
 (after commit)
 Step6AssignWorker  (via PickListGenerationService.AssignWorkersAsync)
@@ -248,6 +249,10 @@ Uses `PickListPriorityResolver.Resolve(order, FixedPriority)`:
 | Standard (no cluster) | 4 |
 | Standard + has `ClusterId` | 5 |
 | Default | 4 |
+
+**DEMO-7:** `PickListPriorityResolver` is unchanged. When `PickListSettings.EnableDockTimePriority` is on, Step 5b
+overwrites the Priority of the Combine Bin pick lists afterwards (see below); the per-line order-type priority still
+drives Step 4 sorting and Step 5 splitting.
 
 Lower number = higher priority in Step 4 sort.
 
@@ -337,6 +342,25 @@ For normal generation (not short-pick): sets `order.IsPicklistCreated = true` wh
 
 ---
 
+### Step 5b — `Step5bApplyDockTimePriority` (DEMO-7)
+
+Chained after Step 5 only when `PickListSettings.EnableDockTimePriority` is true (default false). For Combine Bin runs
+(not short-pick or sort-item runs) it overwrites `PickList.Priority` of every `PickingToCluster`, `ClusterToRoute` and
+`PickingToRoute` pick list with a dense earliest-first rank (1 = earliest, no time = last). It never changes splitting
+or the number of pick lists. Rules are pure in `DockTimePriorityRules` (tested in `DockTimePriorityRulesTests.cs`):
+
+| Rule | Pick list time |
+|------|----------------|
+| PR-02 Bin to Cluster | earliest SKU time; SKU time = earliest among the routes (orders) the SKU is in |
+| PR-03 / Q9 | per order: route DockTime ?? route DispatchTime ?? `WmsOrder.DeliveryDateTime` (slot end) |
+| PR-04 Cluster to Route | earliest among the routes it drops to |
+| PR-05 Bin to Route | the route's dock time |
+
+Route times come from `IRouteDockTimeProvider`. The default `NullRouteDockTimeProvider` (TryAddScoped) knows none,
+so until the domain owners register a real provider every time falls through to `DeliveryDateTime`.
+
+---
+
 ### Step 6 — `Step6AssignWorker`
 
 **Purpose:** Create **PICK** work tasks and assign workers (round-robin).
@@ -346,7 +370,11 @@ For normal generation (not short-pick): sets `order.IsPicklistCreated = true` wh
 1. `LoadAssignableWorkersAsync` — `GetAssignableWorkersQuery` with `TaskType = PICK`
 2. For each pick list in `PENDING` status:
    - `AddTaskCommand` → task name `Pick-{PickListNumber}`, reference `PickListUuid`
-   - Assign next worker (`WorkerIndex % workerCount`)
+   - Assign next worker via `PickerPoolRules.SelectWorker`: shared round robin (`WorkerIndex % workerCount`), or —
+     DEMO-7 AS-01, when `PickListSettings.EnableSeparatePickersPerType` is on and the pick list's type has a pool in
+     `PickersByPickListType` (PickListTypeEnum name → Worker ids) — round robin within that pool only, with a
+     per-type index (`WorkerIndexByPickListType`). A pool with no assignable worker leaves the pick list unassigned.
+   - No worker selected → return without creating a task (pick list stays `PENDING`, unassigned)
    - Set `pickList.AssignedWorkerId`
    - Save per pick list
 
@@ -473,6 +501,10 @@ RequestSortItemsCommand
 | `Step3SelectDropZone.cs` | Drop location rules |
 | `Step4SortAllocationLines.cs` | Pick path sorting |
 | `Step5BreakIntoPickLists.cs` | Split + persist pick lists |
+| `Step5bApplyDockTimePriority.cs` | DEMO-7 dock-time priority (switch-gated) |
+| `DockTimePriorityRules.cs` | DEMO-7 pure dock-time rules |
+| `IRouteDockTimeProvider.cs` | DEMO-7 route dock/dispatch time seam + null provider |
+| `PickerPoolRules.cs` | DEMO-7 pure per-type picker pool selection |
 | `Step6AssignWorker.cs` | PICK task + worker assignment |
 | `OrderInventoryAllocationService.cs` | Upstream bin allocation |
 | `GeneratePickListsCommand.cs` | Route batch entry |

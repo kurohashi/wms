@@ -13,6 +13,12 @@ public sealed class PickListGenerationOptions
     public int WorkerIndex { get; init; }
 
     /// <summary>
+    /// DEMO-7 (AS-01): per pick list type round-robin indexes. Pass the same instance across runs to keep each type's
+    /// rotation going (like <see cref="WorkerIndex"/>). Null starts a fresh dictionary for the run.
+    /// </summary>
+    public IDictionary<int, int>? WorkerIndexByPickListType { get; init; }
+
+    /// <summary>
     /// DEMO-4: Full Bin Only / All Bin. Only read when <see cref="CombineAcrossOrders"/> is true.
     /// </summary>
     public BinAllocationModeEnum BinAllocationMode { get; init; } = BinAllocationModeEnum.AllBin;

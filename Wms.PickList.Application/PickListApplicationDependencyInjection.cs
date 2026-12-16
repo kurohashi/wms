@@ -1,8 +1,10 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Wms.PickList.Application.Common;
 using Wms.PickList.Application.Services;
 using Wms.PickList.Application.Services.Cancellation;
+using Wms.PickList.Application.Services.Generation;
 
 namespace Wms.PickList.Application;
 
@@ -41,6 +43,8 @@ public static class PickListApplicationDependencyInjection
         }
 
         services.AddScoped<OrderInventoryAllocationService>();
+        // DEMO-7: default (empty) route dock/dispatch time provider; the domain owners register the real one.
+        services.TryAddScoped<IRouteDockTimeProvider, NullRouteDockTimeProvider>();
         services.AddScoped<PickListGenerationService>();
 
         services.AddSingleton<GeneratePickListsQueue>();

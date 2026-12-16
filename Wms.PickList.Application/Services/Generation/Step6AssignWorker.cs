@@ -4,18 +4,23 @@ using Wms.Contracts.HttpCurrentUser;
 using Wms.Contracts.Interfaces;
 using Wms.Domain.Enums;
 using Wms.Persistence.DbContexts;
+using Wms.PickList.Application.Common;
+using Wms.PickList.Application.Enums;
 using Wms.Work.Application.Worker.Query;
 
 namespace Wms.PickList.Application.Services.Generation;
 
 /// <summary>
 /// Step 6: Create PICK tasks for allocated pick lists and assign them to warehouse workers (round-robin).
+/// DEMO-7 (AS-01): with <see cref="PickListSettings.EnableSeparatePickersPerType"/> on, a pick list type that has a pool
+/// in <see cref="PickListSettings.PickersByPickListType"/> is assigned round robin within that pool only.
 /// </summary>
 internal sealed class Step6AssignWorker(
     WmsDbContextWrite dbContext,
     ICurrentUser currentUser,
     IFcmNotificationService? fcmService = null,
-    ILogger<Work.Application.Tasks.Comand.AddTaskCommand.Handler>? logger = null) : PickListGenerationStepBase(dbContext)
+    ILogger<Work.Application.Tasks.Comand.AddTaskCommand.Handler>? logger = null,
+    PickListSettings? settings = null) : PickListGenerationStepBase(dbContext)
 {
     private const string PickTaskType = nameof(TaskTypeEnum.PICK);
     private const string PickListReferenceName = "PickList";
@@ -72,12 +77,22 @@ internal sealed class Step6AssignWorker(
         if (pickList.Status != nameof(PickListStatus.PENDING))
             return;
 
-        var worker = null as Wms.Domain.Entities.Worker;
-        if (workers.Count > 0)
-        {
-            worker = workers[context.WorkerIndex % workers.Count];
-            context.WorkerIndex++;
-        }
+        // DEMO-7 (AS-01): per-type pool when configured, else today's shared round robin.
+        var sharedIndex = context.WorkerIndex;
+        var worker = PickerPoolRules.SelectWorker(
+            workers,
+            w => w.Id.ToString(),
+            (int?)(PickListTypeEnum?)pickList.PickListType ?? 0,
+            settings?.PickersByPickListType,
+            settings?.EnableSeparatePickersPerType == true,
+            context.WorkerIndexByPickListType,
+            ref sharedIndex);
+        context.WorkerIndex = sharedIndex;
+
+        // No assignable worker (none loaded, or the type's pool has none available): leave the pick list PENDING and
+        // unassigned for a later assignment pass. This also fixes the NullReferenceException on worker.Id below.
+        if (worker is null)
+            return;
 
         var dto = new Work.Application.Tasks.Dto.AddTaskDto
         {
@@ -87,7 +102,7 @@ internal sealed class Step6AssignWorker(
             ReferenceId = pickList.PickListUuid,
             ReferenceName = PickListReferenceName,
             OrderRef = pickList.PickListNumber,
-            WorkerUuidList = workers.Count > 0 ? [worker!.WorkerUuid] : []
+            WorkerUuidList = [worker.WorkerUuid]
         };
 
         var addTaskHandler = new Work.Application.Tasks.Comand.AddTaskCommand.Handler(DbContext, currentUser, fcmService, logger);

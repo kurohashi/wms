@@ -74,6 +74,8 @@ public sealed class GenerateClusterCombinedPickListsCommand(
             var ordersMarkedGenerated = 0;
             var workersAssigned = 0;
             var workerIndex = 0;
+            // DEMO-7 (AS-01): one per-type round-robin state shared by every warehouse run.
+            var workerIndexByPickListType = new Dictionary<int, int>();
 
             // PickListGenerationContext reads the warehouse from its first order, so run once per warehouse.
             foreach (var warehouseOrders in orders.GroupBy(o => o.WarehouseId))
@@ -82,6 +84,7 @@ public sealed class GenerateClusterCombinedPickListsCommand(
                 {
                     FixedPriority = PickListGenerationOptions.ClusterOrderPriority,
                     WorkerIndex = workerIndex,
+                    WorkerIndexByPickListType = workerIndexByPickListType,
                     CombineAcrossOrders = true,
                     BinAllocationMode = command.BinAllocationMode,
                     ClusterCapacity = clusterCapacity
