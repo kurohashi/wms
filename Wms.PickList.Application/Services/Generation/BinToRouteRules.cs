@@ -99,7 +99,7 @@ internal static class BinToRouteRules
             {
                 var frozenIndex = frozenGroups.FindIndex(g => g.ZoneId == zoneId);
                 if (frozenIndex < 0)
-                    frozenGroups.Add((zoneId, frozenBinId, [line]));
+                    frozenGroups.Add((zoneId, frozenBinId, new List<T> { line }));
                 else
                     frozenGroups[frozenIndex].Lines.Add(line);
                 continue;
@@ -113,7 +113,7 @@ internal static class BinToRouteRules
 
             var routeIndex = routeGroups.FindIndex(g => g.RouteId == routeId && g.ZoneId == line.ZoneId);
             if (routeIndex < 0)
-                routeGroups.Add((routeId, line.ZoneId, [line]));
+                routeGroups.Add((routeId, line.ZoneId, new List<T> { line }));
             else
                 routeGroups[routeIndex].Lines.Add(line);
         }

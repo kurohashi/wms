@@ -217,6 +217,60 @@ public class BinToRouteRulesTests
     }
 
     [Fact]
+    public void Partition_FrozenLineOfOrderWithoutRoute_StillGoesToItsZoneFrozenGroup()
+    {
+        // BR-04: the frozen picklist is per zone, not per route, so a missing route does not strand frozen stock.
+        var frozenUnrouted = Line(order: 1, sku: 7, route: null, zone: Z1, storageType: Freezer);
+
+        var partition = BinToRouteRules.Partition(new[] { frozenUnrouted }, Z1Z2FrozenBins);
+
+        Assert.Same(frozenUnrouted, Assert.Single(Assert.Single(partition.FrozenGroups).Lines));
+        Assert.Empty(partition.Unrouted);
+    }
+
+    [Fact]
+    public void Partition_FrozenLineOfOrderWithoutRoute_AndNoFrozenBin_IsUnrouted()
+    {
+        var frozenUnrouted = Line(order: 1, sku: 7, route: null, zone: Z1, storageType: Freezer);
+
+        var partition = BinToRouteRules.Partition(new[] { frozenUnrouted }, NoFrozenBins);
+
+        Assert.Empty(partition.FrozenGroups);
+        Assert.Empty(partition.RouteGroups);
+        Assert.Same(frozenUnrouted, Assert.Single(partition.Unrouted));
+    }
+
+    [Fact]
+    public void Partition_MixedLines_PutsEveryLineInExactlyOneBucket()
+    {
+        // No inventory is lost or duplicated: every input line ends up in exactly one group or in Unrouted.
+        var lines = new[]
+        {
+            Line(order: 1, sku: 7, route: R1, zone: Z1),
+            Line(order: 1, sku: 8, route: R1, zone: Z1, storageType: Freezer),
+            Line(order: 2, sku: 8, route: R2, zone: Z2, storageType: Freezer),
+            Line(order: 3, sku: 9, route: R2, zone: Z2, bulk: false),
+            Line(order: 4, sku: 10, route: null, zone: Z1),
+            Line(order: 5, sku: 11, route: R1, zone: 30, storageType: Freezer)
+        };
+        var onlyZ1 = new Dictionary<long, long> { [Z1] = FrzCluster1 };
+
+        var partition = BinToRouteRules.Partition(lines, onlyZ1);
+
+        var bucketed = partition.RouteGroups.SelectMany(g => g.Lines)
+            .Concat(partition.FrozenGroups.SelectMany(g => g.Lines))
+            .Concat(partition.Unrouted)
+            .ToList();
+
+        Assert.Equal(lines.Length, bucketed.Count);
+        Assert.All(lines, l => Assert.Single(bucketed, b => ReferenceEquals(b, l)));
+        // Z1 frozen → FrzCluster1; Z2 has no frozen bin → its route group; zone 30 has none → its route group.
+        Assert.Equal((Z1, FrzCluster1), (Assert.Single(partition.FrozenGroups).ZoneId, partition.FrozenGroups[0].FrozenClusterBinId));
+        Assert.Equal(3, partition.RouteGroups.Count);
+        Assert.Single(partition.Unrouted);
+    }
+
+    [Fact]
     public void Partition_NoLines_IsEmpty()
     {
         var partition = BinToRouteRules.Partition(Array.Empty<FakeLine>(), Z1Z2FrozenBins);
