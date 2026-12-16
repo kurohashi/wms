@@ -59,7 +59,13 @@ internal sealed class GeneratePickListsBackgroundService(
 
                 // DEMO-5: the Cluster to Route switch applies to this route batch run only, so quick-order and
                 // cluster bulk (Bin to Cluster) generation keep their behaviour while it is on.
-                var options = new PickListGenerationOptions { CombineBinAllocation = settings.Value.EnableClusterToRoute };
+                // DEMO-6: the Bin to Route (and frozen Bin to FrzCluster) switches apply to this route batch run too.
+                var options = new PickListGenerationOptions
+                {
+                    CombineBinAllocation = settings.Value.EnableClusterToRoute,
+                    BinToRoute = settings.Value.EnableBinToRoute,
+                    FrozenClusterPicking = settings.Value.EnableFrozenClusterPicking
+                };
                 var runResult = await generationService.GenerateAsync(orders, options, ct);
 
                 logger.LogInformation(

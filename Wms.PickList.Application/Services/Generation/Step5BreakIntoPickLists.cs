@@ -32,6 +32,13 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
             return;
         }
 
+        // DEMO-6: Bin to Route (PRD 5.3). Cluster to Route wins when both are on.
+        if (context.IsBinToRoute)
+        {
+            await ExecuteBinToRouteAsync(context, ct);
+            return;
+        }
+
         var pickListDrafts = BuildPickListDrafts(context.AllocationLines, context.MaxUniqueSkus);
         var allocationIds = context.AllocationLines
             .Select(l => l.InventoryAllocationId)
@@ -90,13 +97,14 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
     /// </summary>
     private async Task ExecuteCombinedAsync(PickListGenerationContext context, CancellationToken ct)
     {
-        var bulkOrderItemIds = context.OrderItemDrafts
-            .Where(d => d.IsBulkPick)
-            .Select(d => d.OrderItem.Id)
-            .ToHashSet();
+        // DEMO-6 (BR-03 / AC-26): frozen SKUs never go to Bin to Cluster, even when Bulk = 1. Their allocations stay
+        // unlinked (PickListItemId == null), so the Bin to Route run picks them up.
+        var frozenSkuIds = BinToRouteRules.FrozenSkuIds(context.AllocationLines.Select(l => new RouteLine(context, l)));
 
         var allLines = context.AllocationLines.Select(l => new CombinedLine(l)).ToList();
-        var bulkLines = allLines.Where(l => bulkOrderItemIds.Contains(l.Draft.OrderItem.Id)).ToList();
+        var bulkLines = allLines
+            .Where(l => BinToRouteRules.IsEligibleForBinToCluster(new RouteLine(context, l.Draft), frozenSkuIds))
+            .ToList();
 
         // Stock on hand is needed in both modes: Full Bin Only filters on it, and both modes use it to tell a
         // full bin (own pick list) from a partial one (combined).
@@ -266,6 +274,111 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
     }
 
     /// <summary>
+    /// DEMO-6 Bin to Route (PRD "Combine Bin Allocation" 5.3). The remaining unlinked lines of routed orders become
+    /// exactly one PickingToRoute pick list per (RouteId, ZoneId): no MaxUniqueSkus or weight split (BR-02). Step 1
+    /// only loads allocations with PickListItemId == null, so only the quantity other pick lists have not already
+    /// covered is used (BR-01 / Q8). Frozen lines are picked here, never in Bin to Cluster (BR-03). With frozen cluster
+    /// picking on, frozen lines of a zone that has a frozen cluster bin become one PickingToFrozenCluster pick list per
+    /// zone, every line dropped into that bin (BR-04); otherwise they stay on the route+zone pick list.
+    /// </summary>
+    private async Task ExecuteBinToRouteAsync(PickListGenerationContext context, CancellationToken ct)
+    {
+        var frozenBins = context.EnableFrozenClusterPicking
+            ? context.FrozenClusterBinByZoneId
+            : new Dictionary<long, long>();
+
+        var partition = BinToRouteRules.Partition(
+            context.AllocationLines.Select(l => new RouteLine(context, l)).ToList(),
+            frozenBins);
+
+        // Orders with no route get no Bin to Route pick list (nudge only, same as Cluster to Route CR-02).
+        foreach (var line in partition.Unrouted)
+            context.OrdersWithoutRoute.Add(line.OrderId);
+
+        var allocationIds = partition.RouteGroups.SelectMany(g => g.Lines)
+            .Concat(partition.FrozenGroups.SelectMany(g => g.Lines))
+            .Select(l => l.Draft.InventoryAllocationId)
+            .Distinct()
+            .ToList();
+
+        if (allocationIds.Count == 0)
+            return;
+
+        var allocationsById = await DbContext.InventoryAllocations
+            .Include(a => a.BinInventoryReservations)
+            .Where(a => allocationIds.Contains(a.Id))
+            .ToDictionaryAsync(a => a.Id, ct);
+
+        foreach (var group in partition.RouteGroups)
+        {
+            // Each line keeps the route drop bin Step 3 gave it; the header takes the first line's drop.
+            var lines = group.Lines.Select(l => l.Draft).ToList();
+            var draft = NewSingleGroupDraft(lines, lines[0].DropLocationId);
+            draft.Lines.AddRange(lines);
+
+            var pickList = await PersistPickListAsync(context, draft, allocationsById, ct);
+            if (pickList is not null)
+                pickList.PickListType = PickListTypeEnum.PickingToRoute;
+        }
+
+        foreach (var group in partition.FrozenGroups)
+        {
+            // BR-04: all of the zone's frozen lines go into that zone's frozen cluster bin.
+            var lines = group.Lines
+                .Select(l => WithCombinedKey(l.Draft, group.FrozenClusterBinId, l.Draft.Priority))
+                .ToList();
+            var draft = NewSingleGroupDraft(lines, group.FrozenClusterBinId);
+            draft.Lines.AddRange(lines);
+
+            var pickList = await PersistPickListAsync(context, draft, allocationsById, ct);
+            if (pickList is not null)
+                pickList.PickListType = PickListTypeEnum.PickingToFrozenCluster;
+        }
+
+        if (context.ShortPickOrderItems is not null || context.PickLists.Count == 0)
+            return;
+
+        var allocatedOrderItemIds = context.PickLists
+            .SelectMany(p => p.PickListItems)
+            .Select(i => i.OrderItemId)
+            .Where(id => id.HasValue)
+            .Select(id => id!.Value)
+            .ToHashSet();
+
+        var ordersToMark = ClusterBinCombiner.OrdersToMarkPicklistCreated(
+            context.Orders.Select(o => (o.Id, (IReadOnlyCollection<long>)o.WmsOrderItems.Select(i => i.Id).ToList())),
+            allocatedOrderItemIds,
+            context.OrdersWithExcludedLines).ToHashSet();
+
+        foreach (var order in context.Orders)
+        {
+            if (!ordersToMark.Contains(order.Id))
+                continue;
+
+            order.IsPicklistCreated = true;
+            order.UpdatedAt = context.Now;
+            context.Counters.OrdersMarkedGenerated++;
+        }
+    }
+
+    /// <summary>
+    /// DEMO-6: the header of a pick list built from one whole group (no splitting): the given drop location, the most
+    /// urgent priority of its lines, and storage type, skill and cluster flag from the first line.
+    /// </summary>
+    private static PickListDraft NewSingleGroupDraft(IReadOnlyList<PickListAllocationLineDraft> lines, long? dropLocationId)
+    {
+        var first = lines[0];
+        return new PickListDraft
+        {
+            DropLocationId = dropLocationId,
+            StorageTypeId = first.StorageTypeId,
+            Priority = lines.Min(l => l.Priority),
+            SkillId = first.SkillId,
+            IsFromClusterBin = first.IsFromClusterBin
+        };
+    }
+
+    /// <summary>
     /// DEMO-5 (CR-05 / AC-25): per cluster bin and SKU, when the stock the run holds there is less than what its route
     /// orders still need, re-allots that stock with <see cref="ClusterShortageAllotter"/> (priority, then creation
     /// time, earliest first) and hands it out of the existing allocation rows. Unmet quantities go to
@@ -338,7 +451,10 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
                     SkillId = segment.SkillId,
                     SkillCapacity = segment.SkillCapacity,
                     BinSequence = segment.BinSequence,
-                    ItemStatus = recipient.ItemStatus
+                    ItemStatus = recipient.ItemStatus,
+                    IsBulkPick = recipient.IsBulkPick,
+                    ZoneId = segment.ZoneId,
+                    ZoneCode = segment.ZoneCode
                 });
             }
         }
@@ -438,6 +554,27 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
         public int Priority => Draft.Priority;
     }
 
+    /// <summary>
+    /// DEMO-6: adapts a <see cref="PickListAllocationLineDraft"/> to <see cref="IBinToRouteLine"/> for the pure
+    /// <see cref="BinToRouteRules"/>. The route comes from Step 3's OrderId → RouteId map.
+    /// </summary>
+    private sealed class RouteLine(PickListGenerationContext context, PickListAllocationLineDraft draft) : IBinToRouteLine
+    {
+        public PickListAllocationLineDraft Draft { get; } = draft;
+
+        public long OrderId => Draft.Order.Id;
+
+        public long SkuId => Draft.SkuId;
+
+        public bool IsBulkPick => Draft.IsBulkPick;
+
+        public Guid? StorageTypeId => Draft.StorageTypeId;
+
+        public int? RouteId => context.OrderRouteByOrderId.TryGetValue(Draft.Order.Id, out var routeId) ? routeId : null;
+
+        public long? ZoneId => Draft.ZoneId;
+    }
+
     private static PickListAllocationLineDraft WithCombinedKey(
         PickListAllocationLineDraft line,
         long? dropLocationId,
@@ -460,7 +597,10 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
         SkillId = line.SkillId,
         SkillCapacity = line.SkillCapacity,
         BinSequence = line.BinSequence,
-        ItemStatus = line.ItemStatus
+        ItemStatus = line.ItemStatus,
+        IsBulkPick = line.IsBulkPick,
+        ZoneId = line.ZoneId,
+        ZoneCode = line.ZoneCode
     };
 
     /// <summary>
@@ -778,7 +918,10 @@ internal sealed class Step5BreakIntoPickLists(WmsDbContextWrite dbContext)
                     SkillId = line.SkillId,
                     SkillCapacity = line.SkillCapacity,
                     BinSequence = line.BinSequence,
-                    ItemStatus = line.ItemStatus
+                    ItemStatus = line.ItemStatus,
+                    IsBulkPick = line.IsBulkPick,
+                    ZoneId = line.ZoneId,
+                    ZoneCode = line.ZoneCode
                 };
                 current!.Lines.Add(chunkLine);
 

@@ -33,6 +33,9 @@ internal sealed class Step3SelectDropZone(WmsDbContextWrite dbContext) : PickLis
             .Select(g => new { OrderId = g.Key, RouteId = g.Select(ro => ro.RouteId).First() })
             .ToDictionaryAsync(x => x.OrderId, x => x.RouteId, ct);
 
+        // DEMO-6: published for Step 5's Bin to Route split (one pick list per route and zone).
+        context.OrderRouteByOrderId = orderRouteMap;
+
         var routeIds = orderRouteMap.Values.Distinct().ToList();
 
         // 1.2 Route drop bins when separate zone picking is off.
@@ -99,6 +102,18 @@ internal sealed class Step3SelectDropZone(WmsDbContextWrite dbContext) : PickLis
             .Where(b => HasZoneCode(b.Aisle.Zone, finalZoneCode))
             .ToList();
 
+        // DEMO-6 (BR-04): each zone's frozen cluster bin (FrzCluster), by convention (see BinToRouteRules).
+        if (context.IsBinToRoute && context.EnableFrozenClusterPicking)
+        {
+            context.FrozenClusterBinByZoneId = BinToRouteRules.FrozenClusterBinByZone(
+                warehouseBins.Select(b => new FrozenClusterBinCandidate(
+                    (long)b.Aisle.Zone.Id,
+                    b.Id,
+                    b.Code,
+                    b.IsClusterBased,
+                    b.StorageTypeUuid != null)));
+        }
+
         foreach (var draft in context.OrderItemDrafts)
         {
             var order = draft.Order;
@@ -141,7 +156,8 @@ internal sealed class Step3SelectDropZone(WmsDbContextWrite dbContext) : PickLis
                 throw new BusinessRuleException($"No suitable drop bin found for order {order.UniqueOrderId} (route: {isRouteOrder}, cluster: {hasCluster}).");
 
             // For cluster drop zones, only products with IsBulkPick = true are picked. Non-bulk items are skipped.
-            if (dropBin.IsClusterBased && !draft.IsBulkPick)
+            // DEMO-6: not in Bin to Route mode, where every remaining line (frozen and non-bulk too) reaches Step 5.
+            if (!context.IsBinToRoute && dropBin.IsClusterBased && !draft.IsBulkPick)
             {
                 draft.BinAllocations.Clear();
                 draft.DropLocationId = null;
