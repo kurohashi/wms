@@ -44,6 +44,8 @@ internal sealed class GeneratePickListsBackgroundService(
             var fcmService = scope.ServiceProvider.GetService<IFcmNotificationService>();
             var taskLogger = scope.ServiceProvider.GetService<ILogger<Work.Application.Tasks.Comand.AddTaskCommand.Handler>>();
             var generationLogger = scope.ServiceProvider.GetService<ILogger<PickListGenerationService>>();
+            // DEMO-7: route dock/dispatch times for dock-time priority (null provider until the domain registers one).
+            var routeDockTimeProvider = scope.ServiceProvider.GetService<Generation.IRouteDockTimeProvider>();
 
             var orders = await dbContext.WmsOrders
                 .Include(o => o.WmsOrderItems)
@@ -55,7 +57,7 @@ internal sealed class GeneratePickListsBackgroundService(
             {
                 var systemUser = new SystemUser(orders[0].WarehouseId);
 
-                var generationService = new PickListGenerationService(dbContext, systemUser, allocationService, settings, fcmService, taskLogger, generationLogger);
+                var generationService = new PickListGenerationService(dbContext, systemUser, allocationService, settings, fcmService, taskLogger, generationLogger, routeDockTimeProvider);
 
                 // DEMO-5: the Cluster to Route switch applies to this route batch run only, so quick-order and
                 // cluster bulk (Bin to Cluster) generation keep their behaviour while it is on.

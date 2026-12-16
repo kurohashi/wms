@@ -16,6 +16,12 @@ internal sealed class PickListGenerationContext
     public int WorkerIndex { get; set; }
 
     /// <summary>
+    /// DEMO-7 (AS-01): round-robin index per pick list type (int value of PickListTypeEnum) for separate picker pools.
+    /// The same instance can be shared across runs (Bin to Cluster passes it from one warehouse to the next).
+    /// </summary>
+    public IDictionary<int, int> WorkerIndexByPickListType { get; init; } = new Dictionary<int, int>();
+
+    /// <summary>
     /// When set, only these order items are processed (short-pick regeneration).
     /// </summary>
     public IReadOnlyList<WmsOrderItem>? ShortPickOrderItems { get; init; }

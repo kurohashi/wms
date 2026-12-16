@@ -25,6 +25,9 @@
 		<!-- DEMO-6: the pure Bin to Route / frozen Bin to FrzCluster rules, and the pick list type enum they stamp. -->
 		<Compile Include="..\Wms.PickList.Application\Services\Generation\BinToRouteRules.cs" Link="Generation\BinToRouteRules.cs" />
 		<Compile Include="..\Wms.PickList.Application\Enums\PickListTypeEnum.cs" Link="Enums\PickListTypeEnum.cs" />
+		<!-- DEMO-7: the pure dock-time priority rules and the per-type picker pool rule (reads PickListTypeEnum above). -->
+		<Compile Include="..\Wms.PickList.Application\Services\Generation\DockTimePriorityRules.cs" Link="Generation\DockTimePriorityRules.cs" />
+		<Compile Include="..\Wms.PickList.Application\Services\Generation\PickerPoolRules.cs" Link="Generation\PickerPoolRules.cs" />
 	</ItemGroup>
 
 	<ItemGroup>
